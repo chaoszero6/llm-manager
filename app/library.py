@@ -73,12 +73,15 @@ def _scan_folder(folder: Path, model_id: str, dev: int) -> dict | None:
     if not any(files.values()):
         return None
     real = os.path.realpath(folder)
+    # the tier is where the weights really are (a folder of symlinks to HDD files is an HDD model)
+    probe = files["weights"][0]["path"] if files["weights"] else real
     try:
-        tier = "SSD" if os.stat(real).st_dev == dev else "HDD"
+        tier = "SSD" if os.stat(os.path.realpath(probe)).st_dev == dev else "HDD"
     except OSError:
         tier = "?"
+    linked = folder.is_symlink() or any(os.path.islink(f["path"]) for k in files for f in files[k])
     return {"id": model_id, "folder": str(folder), "realpath": real, "tier": tier,
-            "symlink": folder.is_symlink(), **files}
+            "symlink": linked, **files}
 
 
 def scan(force: bool = False) -> list[dict]:
@@ -120,9 +123,12 @@ def find_file(path: str) -> dict | None:
 def allowed_path(path: str) -> bool:
     """Profiles may only point at files inside a library root."""
     rp = os.path.realpath(path)
+    ap = os.path.normpath(os.path.abspath(path))
+    if ".." in path.split("/"):
+        return False
     for root in SETTINGS["library_roots"]:
         for base in {os.path.realpath(root), root}:
-            if rp.startswith(base.rstrip("/") + "/"):
+            if rp.startswith(base.rstrip("/") + "/") or ap.startswith(base.rstrip("/") + "/"):
                 return True
     for m in scan():
         if rp.startswith(m["realpath"].rstrip("/") + "/"):

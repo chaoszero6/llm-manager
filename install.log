@@ -1,1 +1,4 @@
 deps ok 0.165.1
+Created symlink '/etc/systemd/system/multi-user.target.wants/llm-manager.service' → '/etc/systemd/system/llm-manager.service'.
+active
+INSTALL_DONE
