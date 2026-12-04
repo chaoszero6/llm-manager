@@ -1,0 +1,15 @@
+[Unit]
+Description=LLM manager: page + API on :8600 (starts no model at boot)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/llm-manager
+ExecStart=/opt/llm-manager/.venv/bin/python -m app.main
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target

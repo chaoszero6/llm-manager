@@ -1,0 +1,102 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>LLM manager · 207</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <div class="brand">LLM manager <span class="muted">207</span></div>
+  <div id="chips" class="chips"></div>
+  <div class="actions">
+    <button id="comfyBtn" class="btn">ComfyUI …</button>
+    <button id="apiBtn" class="btn ghost">API</button>
+  </div>
+</header>
+
+<main>
+  <section>
+    <div class="section-head">
+      <h2>Models</h2>
+      <span class="muted">Profiles you can start. Agents use the name or an alias as <code>model</code>.</span>
+    </div>
+    <div id="profiles" class="list"></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Library</h2>
+      <span class="muted">Built from the files in <code id="roots"></code>.</span>
+      <button id="rescanBtn" class="btn ghost small">Rescan</button>
+    </div>
+    <div id="library" class="list"></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>System services</h2>
+      <span class="muted">Older LLM services, controlled with systemctl.</span>
+    </div>
+    <div id="services" class="list"></div>
+  </section>
+
+  <section>
+    <div class="section-head"><h2>Activity</h2></div>
+    <div id="events" class="events"></div>
+  </section>
+</main>
+
+<dialog id="editDlg">
+  <form id="editForm" method="dialog">
+    <h3 id="editTitle">New profile</h3>
+    <div class="grid">
+      <label>Display name<input name="name" required></label>
+      <label>Model name (id)<input name="slug" pattern="[a-z0-9][a-z0-9._-]*" required></label>
+      <label class="wide">Aliases (comma-separated, also accepted as <code>model</code>)<input name="aliases"></label>
+      <label class="wide">Weights<select name="weights" required></select></label>
+      <label>Engine<select name="engine" required></select></label>
+      <label>Runs on<select name="gpu"><option value="1">GPU (one at a time)</option><option value="0">CPU only</option></select></label>
+      <label class="wide gguf-only">mmproj (vision)<select name="mmproj"></select></label>
+      <label class="wide gguf-only">MTP / draft model<select name="draft"></select></label>
+      <label>Auto-stop after idle (min, 0 = never)<input name="idle_minutes" type="number" min="0"></label>
+      <label>Port (blank = automatic)<input name="port" type="number" min="1024" max="65535"></label>
+    </div>
+    <h4>Engine options</h4>
+    <div id="engineFields" class="grid"></div>
+    <div class="grid">
+      <label class="wide">Extra arguments (passed as-is)<input name="extra_args" placeholder="--flag value"></label>
+      <label class="wide">Environment (KEY=VALUE per line)<textarea name="env" rows="2"></textarea></label>
+    </div>
+    <h4>Command line</h4>
+    <pre id="preview" class="cmd">…</pre>
+    <p id="editError" class="error"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" id="cancelEdit">Cancel</button>
+      <button type="submit" class="btn primary" id="saveEdit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="logDlg">
+  <div class="log-head">
+    <h3 id="logTitle">Logs</h3>
+    <label class="muted"><input type="checkbox" id="logFollow" checked> follow</label>
+    <button class="btn ghost small" id="closeLog">Close</button>
+  </div>
+  <pre id="logBody" class="log"></pre>
+</dialog>
+
+<dialog id="apiDlg">
+  <h3>Agent API</h3>
+  <p>OpenAI-compatible (and Anthropic <code>/v1/messages</code>). Naming a model that is not running starts it.</p>
+  <label>Base URL<input id="apiUrl" readonly></label>
+  <label>API key<input id="apiKey" readonly></label>
+  <pre id="apiExample" class="cmd"></pre>
+  <div class="dlg-actions"><button class="btn" id="closeApi">Close</button></div>
+</dialog>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

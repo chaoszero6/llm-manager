@@ -1,0 +1,84 @@
+"""Paths and settings. Settings live in /etc/llm-manager/settings.json and are created with defaults on first start."""
+import json
+import os
+import secrets
+from pathlib import Path
+
+ETC = Path(os.environ.get("LLM_MANAGER_ETC", "/etc/llm-manager"))
+VAR = Path(os.environ.get("LLM_MANAGER_VAR", "/var/lib/llm-manager"))
+PROFILES_DIR = ETC / "profiles"
+LOG_DIR = VAR / "logs"
+RUNNING_FILE = VAR / "running.json"
+SETTINGS_FILE = ETC / "settings.json"
+ENGINES_FILE = ETC / "engines.json"
+API_KEY_FILE = ETC / "api-key"
+STATIC_DIR = Path(__file__).resolve().parent.parent / "static"
+
+DEFAULT_SETTINGS = {
+    "host": "0.0.0.0",
+    "port": 8600,
+    # folders scanned for models: one sub-folder per model
+    "library_roots": ["/opt/comfyui/models/llm"],
+    "scan_interval_s": 30,
+    "first_engine_port": 8601,
+    # film renders hold a flock on these files (read-only check via /proc/locks)
+    "render_lock_files": [
+        "/root/temp/movie-maker-job/render_batch.sh",
+        "/home/director/temp/movie-maker/render_batch.sh",
+    ],
+    # affiliate renders: a process whose command line matches this regex
+    "render_process_regex": r"render[^ ]*\.sh --env",
+    "render_wait_s": 600,
+    # ComfyUI is only ever controlled with systemctl
+    "comfyui_units": ["comfyui.service", "comfyui-shared.service"],
+    "comfyui_url": "http://127.0.0.1:8188",
+    # older LLM services shown in the page (start/stop/logs only); gpu=true ones are stopped before a GPU model starts
+    "system_services": [
+        {"unit": "fast27-uncensored.service", "gpu": True},
+        {"unit": "fast27.service", "gpu": True},
+        {"unit": "ninfer-us-sidecar.service", "gpu": True},
+        {"unit": "lfm3-vl-2b-uncensored.service", "gpu": False},
+    ],
+    # other GPU LLM units that must not hold the card while a manager model runs
+    "gpu_conflict_units": [
+        "fast27.service", "fast27-uncensored.service", "fast27-shared.service", "fast27-uncensored-shared.service",
+        "ninfer.service", "ninfer-us.service", "ninfer-us-sidecar.service", "ninfer-qwen36-35b.service",
+        "qwen3.8-27b-nvfp4-cuda.service", "qwen3.8-27b-nvfp4us-cuda.service", "qwen3.8-27b-q6k-cuda.service",
+        "qwen3.8-27b-q6kus-cuda.service", "qwen3.8-27b-q8us-cuda.service", "qwen3.8-27b-q6kxl-unsloth-cuda.service",
+        "llama-qwen35-35b-unc.service", "lfm25-24b-q8-cuda.service",
+    ],
+    "vram_free_mib": 1500,
+    "health_timeout_s": 900,
+    "max_restarts": 3,
+}
+
+
+def _write_json(path: Path, data) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2) + "\n")
+    os.replace(tmp, path)
+
+
+def load_settings() -> dict:
+    if not SETTINGS_FILE.exists():
+        _write_json(SETTINGS_FILE, DEFAULT_SETTINGS)
+    data = json.loads(SETTINGS_FILE.read_text())
+    merged = {**DEFAULT_SETTINGS, **data}
+    if merged != data:
+        _write_json(SETTINGS_FILE, merged)
+    return merged
+
+
+def api_key() -> str:
+    if not API_KEY_FILE.exists():
+        API_KEY_FILE.parent.mkdir(parents=True, exist_ok=True)
+        API_KEY_FILE.write_text("llm-" + secrets.token_urlsafe(32) + "\n")
+        os.chmod(API_KEY_FILE, 0o600)
+    return API_KEY_FILE.read_text().strip()
+
+
+SETTINGS = load_settings()
+for d in (PROFILES_DIR, LOG_DIR):
+    d.mkdir(parents=True, exist_ok=True)
+write_json = _write_json
