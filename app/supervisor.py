@@ -122,7 +122,7 @@ class Supervisor:
             await asyncio.sleep(1.5)
 
     async def claim_gpu(self, slug: str) -> None:
-        busy = system.render_busy()
+        busy = system.render_busy() or await self.comfy_busy()
         if busy:
             raise Busy(busy)
         freed = False
@@ -142,6 +142,21 @@ class Supervisor:
         if foreign:
             top = max(foreign, key=lambda p: p["mib"])
             raise Busy(f"GPU memory held outside the manager: {top['mib']} MiB by pid {top['pid']} ({top['cmd'][:80]})")
+
+    async def comfy_busy(self) -> str | None:
+        """A reason if ComfyUI has a job running or queued: an LLM request then waits instead of killing it.
+        A ComfyUI that is not running, or does not answer, has nothing to lose."""
+        if not any([await system.unit_state(u) in ACTIVE for u in SETTINGS["comfyui_units"]]):
+            return None
+        try:
+            async with httpx.AsyncClient(timeout=3) as c:
+                q = (await c.get(SETTINGS["comfyui_url"].rstrip("/") + "/queue")).json()
+        except (httpx.HTTPError, ValueError):
+            return None
+        running, pending = len(q.get("queue_running") or []), len(q.get("queue_pending") or [])
+        if running or pending:
+            return f"ComfyUI is generating ({running} running, {pending} queued)"
+        return None
 
     async def _drain(self, proc, timeout: float = 120.0) -> None:
         """Let in-flight requests finish before the GPU leaves: a client mid-stream (an agent turn

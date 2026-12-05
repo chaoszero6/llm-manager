@@ -264,6 +264,9 @@ async def comfyui(verb: str, force: bool = False, wait: bool = False):
     if verb not in ("start", "stop"):
         return err(400, "start or stop")
     if verb == "start":
+        busy = system.render_busy()
+        if busy:
+            return err(409, f"GPU busy: {busy}")
         running = [p.slug for p in SUP.running_gpu()]
         if running and not force:
             return err(409, f"GPU model running: {', '.join(running)}. Starting ComfyUI stops it.")
