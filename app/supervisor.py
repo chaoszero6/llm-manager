@@ -54,6 +54,7 @@ class Supervisor:
         self.gpu_lock = asyncio.Lock()
         self.events: list[dict] = []          # recent actions, shown in the page
         self.units: dict[str, dict] = {}      # systemd units started/stopped here: action, detail, error
+        self.comfy: dict = {}                 # running ComfyUI: vram_mib, busy, last_active, freed_at (see comfy_poll)
 
     # ---------- bookkeeping ----------
     def note(self, msg: str) -> None:
@@ -146,17 +147,78 @@ class Supervisor:
     async def comfy_busy(self) -> str | None:
         """A reason if ComfyUI has a job running or queued: an LLM request then waits instead of killing it.
         A ComfyUI that is not running, or does not answer, has nothing to lose."""
-        if not any([await system.unit_state(u) in ACTIVE for u in SETTINGS["comfyui_units"]]):
+        if not await self._comfy_units():
             return None
+        q, _ = await _comfy_api()
+        return _queue_text(q)
+
+    async def _comfy_units(self) -> list[str]:
+        return [u for u in SETTINGS["comfyui_units"] if await system.unit_state(u) in ACTIVE]
+
+    async def _comfy_vram(self, units: list[str], g: dict | None = None) -> int:
+        pids = set()
+        for u in units:
+            pids |= set(await system.unit_pids(u))
+        g = g if g is not None else await system.gpu()
+        return sum(p["mib"] for p in (g or {}).get("procs", []) if p["pid"] in pids)
+
+    async def comfy_poll(self) -> dict:
+        """Refresh self.comfy: VRAM held by ComfyUI's processes, whether it has a job, and when it last had one
+        (seen busy here, or the end of the newest job in its history, so short jobs between polls count too)."""
+        units = await self._comfy_units()
+        if not units:
+            self.comfy = {}
+            return self.comfy
+        now, c = time.time(), self.comfy
+        c.setdefault("since", now)
+        q, last_job = await _comfy_api()
+        c.update(unit=units[0], answers=q is not None, busy=_queue_text(q), vram_mib=await self._comfy_vram(units))
+        last = max(c.get("last_active") or 0, last_job or 0, now if c["busy"] else 0)
+        c["last_active"] = last or None
+        # ComfyUI's history lives in its own memory, so a job in it belongs to the ComfyUI running now
+        c["idle_s"] = None if c["busy"] or not c["answers"] else round(now - (last or c["since"]))
+        return c
+
+    async def comfy_free(self, reason: str) -> dict:
+        """Unload ComfyUI's models and free its cached VRAM (ComfyUI's own POST /free), refused while it has a job.
+        Returns once the memory is seen to go, or after 30 s with what was freed by then."""
+        c = await self.comfy_poll()
+        if not c:
+            raise ValueError("ComfyUI is not running")
+        if not c["answers"]:
+            raise ValueError("ComfyUI's API does not answer")
+        if c["busy"]:
+            raise Busy(c["busy"])
+        before = c["vram_mib"]
+        async with httpx.AsyncClient(timeout=10) as cl:
+            r = await cl.post(SETTINGS["comfyui_url"].rstrip("/") + "/free",
+                              json={"unload_models": True, "free_memory": True})
+            r.raise_for_status()
+        after, deadline = before, time.time() + 30
+        while time.time() < deadline:            # ComfyUI applies it in its worker, between jobs: watch it happen
+            await asyncio.sleep(1)
+            after = await self._comfy_vram([c["unit"]])
+            if after <= COMFY_BASE_MIB or after < before - 1024:
+                await asyncio.sleep(2)           # let the rest of the cache go before reading the final figure
+                after = await self._comfy_vram([c["unit"]])
+                break
+        c.update(freed_at=time.time(), vram_mib=after)
+        ok = after <= COMFY_BASE_MIB or after < before - 1024
+        self.note(f"ComfyUI VRAM {'freed' if ok else 'not freed'} ({reason}): "
+                  f"{before / 1024:.1f} → {after / 1024:.1f} GiB")
+        return {"before_mib": before, "after_mib": after, "freed": ok}
+
+    async def _comfy_auto_free(self) -> None:
+        c = await self.comfy_poll()
+        mins = int(SETTINGS.get("comfyui_idle_free_min") or 0)
+        if (not c or mins <= 0 or c["idle_s"] is None or c["idle_s"] < mins * 60
+                or c["vram_mib"] <= COMFY_BASE_MIB
+                or (c.get("freed_at") and (c.get("last_active") or 0) <= c["freed_at"])):   # no job since the last free
+            return
         try:
-            async with httpx.AsyncClient(timeout=3) as c:
-                q = (await c.get(SETTINGS["comfyui_url"].rstrip("/") + "/queue")).json()
-        except (httpx.HTTPError, ValueError):
-            return None
-        running, pending = len(q.get("queue_running") or []), len(q.get("queue_pending") or [])
-        if running or pending:
-            return f"ComfyUI is generating ({running} running, {pending} queued)"
-        return None
+            await self.comfy_free(f"idle for {mins} min")
+        except (Busy, ValueError, httpx.HTTPError) as e:
+            log.info("ComfyUI auto-free skipped: %s", e)
 
     async def _drain(self, proc, timeout: float = 120.0) -> None:
         """Let in-flight requests finish before the GPU leaves: a client mid-stream (an agent turn
@@ -488,6 +550,11 @@ class Supervisor:
                         proc.status, proc.error = "failed", f"exited with code {code} after {proc.restarts} restarts"
                         proc.ready.set()
                         self.note(f"{proc.slug} failed: {proc.error}")
+            if tick % 5 == 0:                       # ComfyUI idle VRAM, every 10 s
+                try:
+                    await self._comfy_auto_free()
+                except Exception:                   # noqa: BLE001 - never stop the supervisor loop
+                    log.exception("ComfyUI idle check failed")
             if tick % 15 == 0:                      # idle auto-stop, every 30 s
                 for proc in list(self.procs.values()):
                     p = profiles.get(proc.slug) or {}
@@ -495,6 +562,33 @@ class Supervisor:
                     if (idle > 0 and proc.status == "running" and proc.active == 0
                             and time.time() - proc.last_used > idle * 60):
                         await self.stop(proc.slug, reason=f"idle for {idle} min")
+
+
+COMFY_BASE_MIB = 1024      # VRAM a ComfyUI with nothing loaded still holds (CUDA context); below this there is nothing to free
+
+
+async def _comfy_api() -> tuple[dict | None, float | None]:
+    """ComfyUI's queue and the end time of its newest job (epoch s), or (None, None) if its API does not answer."""
+    base = SETTINGS["comfyui_url"].rstrip("/")
+    try:
+        async with httpx.AsyncClient(timeout=3) as c:
+            q = (await c.get(base + "/queue")).json()
+            try:
+                h = (await c.get(base + "/history", params={"max_items": 1})).json()
+            except (httpx.HTTPError, ValueError):
+                h = {}
+    except (httpx.HTTPError, ValueError):
+        return None, None
+    stamps = [m[1].get("timestamp") for v in h.values() for m in (v.get("status") or {}).get("messages") or []
+              if isinstance(m, list) and len(m) > 1 and isinstance(m[1], dict) and m[1].get("timestamp")]
+    return q, (max(stamps) / 1000 if stamps else None)
+
+
+def _queue_text(q: dict | None) -> str | None:
+    if not q:
+        return None
+    running, pending = len(q.get("queue_running") or []), len(q.get("queue_pending") or [])
+    return f"ComfyUI is generating ({running} running, {pending} queued)" if running or pending else None
 
 
 SUP = Supervisor()

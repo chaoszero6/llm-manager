@@ -19,7 +19,10 @@ header { position: sticky; top: 0; z-index: 5; display: flex; gap: 16px; align-i
 .chip.bad { color: var(--bad); font-weight: 600; }
 .bar { display: inline-block; width: 70px; height: 6px; border-radius: 3px; background: var(--line); vertical-align: middle; margin: 0 4px; overflow: hidden; }
 .bar > i { display: block; height: 100%; background: var(--accent); }
-.actions { display: flex; gap: 8px; }
+.actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+.comfy-vram { display: inline-flex; gap: 6px; align-items: center; }
+.comfy-vram[hidden] { display: none; }
+.comfy-vram select { width: auto; }
 main { max-width: 1200px; margin: 0 auto; padding: 16px 20px 60px; }
 section { margin-top: 22px; }
 .section-head { display: flex; align-items: baseline; gap: 12px; margin-bottom: 8px; }

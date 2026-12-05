@@ -12,6 +12,14 @@
   <div id="chips" class="chips"></div>
   <div class="actions">
     <button id="comfyBtn" class="btn">ComfyUI …</button>
+    <span id="comfyVram" class="comfy-vram" hidden>
+      <button id="comfyFree" class="btn ghost">Free VRAM</button>
+      <select id="comfyAuto" title="Unload ComfyUI's models when it has had no job for this long">
+        <option value="0">Auto-free: off</option><option value="5">Auto-free: 5 min idle</option>
+        <option value="10">Auto-free: 10 min idle</option><option value="15">Auto-free: 15 min idle</option>
+        <option value="30">Auto-free: 30 min idle</option><option value="60">Auto-free: 60 min idle</option>
+      </select>
+    </span>
     <a class="btn" href="/monitor">Monitor</a>
     <button id="apiBtn" class="btn ghost">API</button>
   </div>

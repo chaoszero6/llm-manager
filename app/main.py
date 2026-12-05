@@ -15,7 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from . import engines, hub, library, profiles, system
 from .downloads import DL
 from .monitor import DONE, MON
-from .config import LOG_DIR, SETTINGS, STATIC_DIR, api_key
+from .config import LOG_DIR, SETTINGS, SETTINGS_FILE, STATIC_DIR, api_key, write_json
 from .supervisor import SUP, Busy
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -95,6 +95,7 @@ async def status():
     return {"time": time.time(), "gpu": g, "memory": system.memory(), "disks": system.disks(),
             "render": system.render_busy(), "comfyui": {u: c["unit_state"] for u, c in comfy.items()},
             "comfyui_status": comfy,
+            "comfyui_vram": {**SUP.comfy, "auto_free_min": SETTINGS.get("comfyui_idle_free_min", 0)} if SUP.comfy else None,
             "running": [p.info() for p in SUP.procs.values() if p.status != "stopped"],
             "events": SUP.events[-30:]}
 
@@ -254,6 +255,34 @@ async def comfyui_status():
     """Checked state per unit: status is starting | running | stopping | stopped | failed; running only once
     ComfyUI's API answers."""
     return {u: await SUP.unit_status(u, "comfyui") for u in SETTINGS["comfyui_units"]}
+
+
+@app.post("/api/comfyui/free")
+async def comfyui_free():
+    """Unload ComfyUI's models now (refused with 409 while it has a job). Returns VRAM before/after."""
+    try:
+        res = await SUP.comfy_free("requested from the page")
+    except Busy as e:
+        return err(409, str(e))
+    except ValueError as e:
+        return err(400, str(e))
+    except httpx.HTTPError as e:
+        return err(502, f"ComfyUI did not take /free: {e}")
+    return res if res["freed"] else err(500, f"VRAM did not drop: {res['before_mib']} → {res['after_mib']} MiB")
+
+
+@app.post("/api/comfyui/auto-free")
+async def comfyui_auto_free(body: dict):
+    """{"minutes": n}: unload ComfyUI's models after n idle minutes; 0 turns it off. Saved in settings.json."""
+    try:
+        n = int(body.get("minutes"))
+    except (TypeError, ValueError):
+        return err(400, "minutes must be a whole number")
+    if not 0 <= n <= 1440:
+        return err(400, "minutes must be 0..1440")
+    SETTINGS["comfyui_idle_free_min"] = n
+    write_json(SETTINGS_FILE, SETTINGS)
+    return {"minutes": n}
 
 
 @app.post("/api/comfyui/{verb}")

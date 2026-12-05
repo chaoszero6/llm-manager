@@ -34,6 +34,8 @@ DEFAULT_SETTINGS = {
     "comfyui_url": "http://127.0.0.1:8188",
     # ComfyUI counts as running once its API answers; it is marked failed if that takes longer than this
     "comfyui_start_timeout_s": 300,
+    # a running ComfyUI with no job for this many minutes has its models unloaded to free VRAM (0 = never)
+    "comfyui_idle_free_min": 10,
     # older LLM services shown in the page (start/stop/logs only); gpu=true ones are stopped before a GPU model starts
     "system_services": [
         {"unit": "fast27-uncensored.service", "gpu": True},

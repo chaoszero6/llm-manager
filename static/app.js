@@ -37,6 +37,7 @@ function renderStatus(s) {
   btn.title = [cs.detail, cs.error].filter(Boolean).join(" — ");
   btn.className = "btn" + (cs.status === "starting" || cs.status === "stopping" ? " pending" : cs.status === "failed" ? " danger" : "");
   btn.dataset.on = on ? "1" : "";
+  renderComfyVram(s.comfyui_vram, cs.status === "running");
   $("#events").innerHTML = s.events.slice().reverse().map((e) => `<div>${new Date(e.t * 1000).toLocaleTimeString()} — ${esc(e.msg)}</div>`).join("") || '<div>Nothing yet.</div>';
 }
 
@@ -53,6 +54,44 @@ $("#comfyBtn").onclick = async () => {
       }
     }
   } catch (e) { alert(e.message); }
+  refresh();
+};
+
+// ComfyUI keeps its models in VRAM between jobs; this shows what it holds and frees it on request or when idle
+function renderComfyVram(v, running) {
+  const box = $("#comfyVram");
+  box.hidden = !running || !v;
+  if (box.hidden) return;
+  const gb = (v.vram_mib / 1024).toFixed(1);
+  const idle = v.idle_s == null ? "" : v.idle_s < 60 ? `idle ${v.idle_s} s` : `idle ${Math.round(v.idle_s / 60)} min`;
+  const b = $("#comfyFree");
+  if (!b.classList.contains("pending")) {
+    b.textContent = v.busy ? `VRAM ${gb} GB · busy` : `Free VRAM · ${gb} GB`;
+    b.disabled = !!v.busy || !v.answers || v.vram_mib <= 1024;
+  }
+  b.title = [v.busy || idle, "Unloads ComfyUI's models; the next job loads them again."].filter(Boolean).join(" — ");
+  const sel = $("#comfyAuto");
+  if (document.activeElement !== sel) {
+    const m = String(v.auto_free_min || 0);
+    if (![...sel.options].some((o) => o.value === m)) sel.add(new Option(`Auto-free: ${m} min idle`, m));
+    sel.value = m;
+  }
+}
+
+$("#comfyFree").onclick = async () => {
+  const b = $("#comfyFree");
+  b.classList.add("pending"); b.disabled = true; b.textContent = "Freeing VRAM…";
+  try {
+    const r = await api("POST", "/api/comfyui/free");
+    b.textContent = `Freed · ${(r.after_mib / 1024).toFixed(1)} GB left`;
+  } catch (e) { alert(e.message); }
+  b.classList.remove("pending");
+  refresh();
+};
+
+$("#comfyAuto").onchange = async (e) => {
+  try { await api("POST", "/api/comfyui/auto-free", { minutes: Number(e.target.value) }); }
+  catch (err) { alert(err.message); }
   refresh();
 };
 
