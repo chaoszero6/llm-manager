@@ -7,10 +7,14 @@ from contextlib import asynccontextmanager
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+import re
+
+from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import engines, library, profiles, system
+from . import engines, hub, library, profiles, system
+from .downloads import DL
+from .monitor import DONE, MON
 from .config import LOG_DIR, SETTINGS, STATIC_DIR, api_key
 from .supervisor import SUP, Busy
 
@@ -27,9 +31,14 @@ async def lifespan(app: FastAPI):
     library.scan(force=True)
     api_key()
     task = asyncio.create_task(SUP.loop())
+    sampler = asyncio.create_task(MON.sampler())
+    downloader = asyncio.create_task(DL.loop())
     log.info("LLM manager on %s:%s", SETTINGS["host"], SETTINGS["port"])
     yield
     task.cancel()
+    sampler.cancel()
+    downloader.cancel()
+    DL.save()
     for slug in list(SUP.procs):
         await SUP.stop(slug, reason="manager shutting down")
     await CLIENT.aclose()
@@ -43,18 +52,49 @@ def err(status: int, msg: str) -> JSONResponse:
     return JSONResponse({"error": msg}, status_code=status)
 
 
+ASSET = re.compile(r'(src|href)="/static/([\w.-]+)"')
+
+
+def _page(name: str) -> HTMLResponse:
+    """A page whose script and style links carry the file's modification time (?v=...): a browser that cached an
+    older app.js or style.css fetches the new one the moment the file changes, without a hard reload."""
+    def versioned(m):
+        try:
+            v = int((STATIC_DIR / m.group(2)).stat().st_mtime)
+        except OSError:
+            return m.group(0)
+        return f'{m.group(1)}="/static/{m.group(2)}?v={v}"'
+    html = ASSET.sub(versioned, (STATIC_DIR / name).read_text())
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
+
+
+@app.middleware("http")
+async def revalidate_static(request: Request, call_next):
+    resp = await call_next(request)
+    if request.url.path.startswith("/static/"):
+        resp.headers["Cache-Control"] = "no-cache"     # always ask; unchanged files answer 304
+    return resp
+
+
 @app.get("/")
 async def page():
-    return FileResponse(STATIC_DIR / "index.html")
+    return _page("index.html")
+
+
+@app.get("/monitor")
+async def monitor_page():
+    return _page("monitor.html")
 
 
 # ---------------- status / library ----------------
 @app.get("/api/status")
 async def status():
     g = await system.gpu()
-    comfy = {u: await system.unit_state(u) for u in SETTINGS["comfyui_units"]}
+    comfy = {u: await SUP.unit_status(u, "comfyui") for u in SETTINGS["comfyui_units"]}
+    # "comfyui" keeps the raw systemd state for older callers; "comfyui_status" is checked (running = API answers)
     return {"time": time.time(), "gpu": g, "memory": system.memory(), "disks": system.disks(),
-            "render": system.render_busy(), "comfyui": comfy,
+            "render": system.render_busy(), "comfyui": {u: c["unit_state"] for u, c in comfy.items()},
+            "comfyui_status": comfy,
             "running": [p.info() for p in SUP.procs.values() if p.status != "stopped"],
             "events": SUP.events[-30:]}
 
@@ -170,6 +210,34 @@ async def profile_logs(slug: str, lines: int = 300):
     return Response("\n".join(data.splitlines()[-lines:]), media_type="text/plain")
 
 
+# ---------------- monitor ----------------
+@app.get("/api/monitor")
+async def monitor_state(since: float = 0):
+    return {"time": time.time(), "served": MON.served, "requests": [r.summary() for r in MON.records],
+            "stats": MON.stats(), "samples": [s for s in MON.samples if s["t"] > since],
+            "running": [p.info() | {"argv": None} for p in SUP.procs.values() if p.status != "stopped"]}
+
+
+@app.get("/api/monitor/mini")
+async def monitor_mini():
+    """The small live panel on the main page: the last 3 minutes of samples and the last few requests."""
+    recs = list(MON.records)
+    return {"time": time.time(), "served": MON.served, "samples": list(MON.samples)[-90:],
+            "active": sum(r.state not in DONE for r in recs), "recent": [r.summary() for r in recs[:6]]}
+
+
+@app.get("/api/monitor/requests/{rid}")
+async def monitor_request(rid: str):
+    r = MON.get(rid)
+    return r.detail() if r else err(404, "request no longer retained")
+
+
+@app.post("/api/monitor/clear")
+async def monitor_clear():
+    MON.clear()
+    return {"ok": True}
+
+
 # ---------------- GPU / ComfyUI / system services ----------------
 @app.post("/api/gpu/yield")
 async def gpu_yield():
@@ -181,8 +249,17 @@ async def comfyui_state():
     return {u: await system.unit_state(u) for u in SETTINGS["comfyui_units"]}
 
 
+@app.get("/api/comfyui/status")
+async def comfyui_status():
+    """Checked state per unit: status is starting | running | stopping | stopped | failed; running only once
+    ComfyUI's API answers."""
+    return {u: await SUP.unit_status(u, "comfyui") for u in SETTINGS["comfyui_units"]}
+
+
 @app.post("/api/comfyui/{verb}")
-async def comfyui(verb: str, force: bool = False):
+async def comfyui(verb: str, force: bool = False, wait: bool = False):
+    """start returns at once (status "starting" until the API answers); with wait=true it returns once ComfyUI
+    answers, or 504 if it did not. stop returns once the service is checked to be gone."""
     unit = SETTINGS["comfyui_units"][0]
     if verb not in ("start", "stop"):
         return err(400, "start or stop")
@@ -192,11 +269,13 @@ async def comfyui(verb: str, force: bool = False):
             return err(409, f"GPU model running: {', '.join(running)}. Starting ComfyUI stops it.")
         if running:
             await SUP.yield_gpu(reason="ComfyUI started from the page")
-    rc, out = await system.systemctl(verb, unit)
-    SUP.note(f"systemctl {verb} {unit}" + ("" if rc == 0 else f" failed: {out}"))
-    if rc != 0:
-        return err(500, out)
-    return {unit: await system.unit_state(unit)}
+        ok = await SUP.unit_start(unit, "comfyui", wait=wait)
+    else:
+        ok = await SUP.unit_stop(unit, reason="stop requested")
+    st = await SUP.unit_status(unit, "comfyui")
+    if not ok:
+        return err(504 if verb == "start" and wait else 500, st["error"] or f"{verb} failed")
+    return {unit: st["unit_state"], "status": st}
 
 
 @app.get("/api/system-services")
@@ -204,7 +283,8 @@ async def services():
     out = []
     for s in SETTINGS["system_services"]:
         if await system.unit_exists(s["unit"]):
-            out.append({**s, "state": await system.unit_state(s["unit"])})
+            st = await SUP.unit_status(s["unit"], "llm")
+            out.append({**s, **st, "state": st["unit_state"]})
     return out
 
 
@@ -222,9 +302,16 @@ async def service_action(unit: str, verb: str):
         if busy:
             return err(409, f"GPU busy: {busy}")
         await SUP.yield_gpu(reason=f"{unit} started from the page")
-    rc, out = await system.systemctl(verb, unit)
-    SUP.note(f"systemctl {verb} {unit}" + ("" if rc == 0 else f" failed: {out}"))
-    return {"unit": unit, "state": await system.unit_state(unit), "rc": rc, "output": out}
+    if verb not in ("start", "stop", "restart"):
+        return err(400, "start, stop or restart")
+    ok = True
+    if verb in ("stop", "restart"):
+        ok = await SUP.unit_stop(unit, reason=f"{verb} requested")
+    if ok and verb in ("start", "restart"):
+        ok = await SUP.unit_start(unit, "llm")
+    st = await SUP.unit_status(unit, "llm")
+    return {"unit": unit, "state": st["unit_state"], "status": st, "rc": 0 if ok else 1,
+            "output": "" if ok else st["error"] or f"{verb} failed"}
 
 
 @app.get("/api/system-services/{unit}/logs")
@@ -232,6 +319,56 @@ async def service_logs(unit: str, lines: int = 300):
     if not _known_unit(unit) and unit not in SETTINGS["comfyui_units"]:
         return err(404, "not a managed service")
     return Response(await system.journal(unit, lines), media_type="text/plain")
+
+
+# ---------------- Hugging Face: search, browse, download ----------------
+@app.get("/api/hub/search")
+async def hub_search(q: str = "", kind: str = "any", sort: str = "downloads", limit: int = 30):
+    try:
+        return await hub.search(q, kind, sort, limit)
+    except httpx.HTTPError as e:
+        return err(502, f"Hugging Face did not answer: {e}")
+
+
+@app.get("/api/hub/repo")
+async def hub_repo(id: str):
+    try:
+        return await hub.repo(id)
+    except ValueError as e:
+        return err(400, str(e))
+    except httpx.HTTPError as e:
+        return err(502, f"Hugging Face did not answer: {e}")
+
+
+@app.get("/api/downloads")
+async def downloads():
+    return DL.view()
+
+
+@app.post("/api/downloads")
+async def downloads_add(request: Request):
+    """{repo, storage: hdd|ssd, files: [{path, folder}]}; folder is a ComfyUI models folder or llm/<name>."""
+    body = await request.json()
+    try:
+        added = await DL.add(body.get("repo", ""), body.get("files") or [], body.get("storage", "hdd"))
+    except (ValueError, PermissionError) as e:
+        return err(400, str(e))
+    except httpx.HTTPError as e:
+        return err(502, f"Hugging Face did not answer: {e}")
+    SUP.note(f"queued {len(added)} download(s) from {body.get('repo')}")
+    return {"added": added}
+
+
+@app.post("/api/downloads/{did}/{verb}")
+async def downloads_action(did: str, verb: str):
+    if verb not in ("cancel", "resume", "remove"):
+        return err(400, "cancel, resume or remove")
+    try:
+        return DL.action(did, verb)
+    except KeyError:
+        return err(404, "no such download")
+    except ValueError as e:
+        return err(409, str(e))
 
 
 # ---------------- agent API ----------------
@@ -246,6 +383,10 @@ async def v1_models(request: Request):
     if not _authorized(request):
         return err(401, "invalid API key")
     data = []
+    cur = SUP.current_slug()
+    if cur:
+        data.append({"id": profiles.CURRENT, "object": "model", "owned_by": "llm-manager", "profile": cur,
+                     "status": SUP.status(cur)})
     for p in profiles.all():
         for name in [p["slug"]] + p.get("aliases", []):
             data.append({"id": name, "object": "model", "owned_by": "llm-manager", "profile": p["slug"],
@@ -264,20 +405,37 @@ async def v1_proxy(path: str, request: Request):
         body = await request.json()
     except ValueError:
         return err(400, "body must be JSON")
-    name = body.get("model", "")
-    p = profiles.by_model_name(name)
-    if not p:
-        running = [x for x in SUP.procs.values() if x.status == "running"]
-        if not name and len(running) == 1:
-            p = profiles.get(running[0].slug)
-        else:
-            return err(404, f"unknown model '{name}'; GET /v1/models lists them")
+    if not isinstance(body, dict):
+        return err(400, "body must be a JSON object")
+    name = (body.get("model") or "").strip()
+    rec = MON.begin(path, body, name or profiles.CURRENT)
+
+    def fail(status: int, msg: str, headers: dict | None = None) -> JSONResponse:
+        rec.http_status = status
+        rec.finish("error", msg)
+        return JSONResponse({"error": msg}, status_code=status, headers=headers)
+
+    if name in ("", profiles.CURRENT):
+        slug = SUP.current_slug()
+        p = profiles.get(slug) if slug else None
+        if not p:
+            return fail(503, "no model is loaded and none was used before: start one on the :8600 page")
+    else:
+        p = profiles.by_model_name(name)
+        if not p:
+            return fail(404, f"unknown model '{name}'; GET /v1/models lists them")
+    rec.profile = p["slug"]
+    if SUP.status(p["slug"]) != "running":
+        rec.state = "loading"
+    t0 = time.time()
     try:
         proc = await SUP.ensure(p["slug"])
     except Busy as e:
-        return JSONResponse({"error": f"GPU busy: {e}; try again later"}, status_code=503, headers={"Retry-After": "60"})
+        return fail(503, f"GPU busy: {e}; try again later", {"Retry-After": "60"})
     except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
-        return err(500, f"could not start {p['slug']}: {e}")
+        return fail(500, f"could not start {p['slug']}: {e}")
+    rec.load_s = round(time.time() - t0, 2) if rec.state == "loading" else None
+    rec.state = "generating"
     body["model"] = p["slug"]
     headers = {k: v for k, v in request.headers.items() if k.lower() in PASS_HEADERS}
     url = f"http://127.0.0.1:{proc.port}/v1/{path}"
@@ -288,17 +446,27 @@ async def v1_proxy(path: str, request: Request):
         upstream = await CLIENT.send(req, stream=True)
     except httpx.HTTPError as e:
         proc.active -= 1
-        return err(502, f"{p['slug']} did not answer: {e}")
+        return fail(502, f"{p['slug']} did not answer: {e}")
+    rec.http_status = upstream.status_code
+    rec.upstream_at = time.time()
 
     async def relay():
+        outcome = "disconnected"
         try:
             async for chunk in upstream.aiter_raw():
                 proc.last_used = time.time()
+                MON.feed(rec, chunk)
                 yield chunk
+            outcome = "completed"
+        except httpx.HTTPError as e:
+            outcome = "error"
+            rec.error = f"{p['slug']} stream broke: {e}"
+            raise
         finally:
             await upstream.aclose()
             proc.active -= 1
             proc.last_used = time.time()
+            rec.finish(outcome)
 
     return StreamingResponse(relay(), status_code=upstream.status_code,
                              media_type=upstream.headers.get("content-type", "application/json"))

@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Monitor · LLM manager · 207</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body class="mon">
+<header>
+  <div class="brand">LLM manager <span class="muted">207 · Monitor</span></div>
+  <div id="chips" class="chips"></div>
+  <div class="actions">
+    <a class="btn ghost" href="/">Models</a>
+  </div>
+</header>
+
+<main>
+  <p id="notice" class="error" hidden></p>
+
+  <div class="cards">
+    <div class="card wide-card">
+      <div class="label">Model</div>
+      <div class="value" id="modelState"><span class="dot"></span><span id="modelName">Connecting…</span></div>
+      <div class="small" id="modelSub">—</div>
+    </div>
+    <div class="card">
+      <div class="label" id="speedLabel">Decode speed</div>
+      <div class="value"><span id="speed">—</span> <span class="unit">tok/s</span></div>
+      <div class="small" id="speedSub">No requests yet</div>
+    </div>
+    <div class="card">
+      <div class="label">Prompt processing</div>
+      <div class="value"><span id="prefill">—</span> <span class="unit">tok/s</span></div>
+      <div class="small" id="prefillSub">Last request · engine timing</div>
+    </div>
+    <div class="card">
+      <div class="label">Time to first token</div>
+      <div class="value" id="ttft">—</div>
+      <div class="small" id="ttftSub">Last streamed request</div>
+    </div>
+    <div class="card">
+      <div class="label">Requests</div>
+      <div class="value" id="count">—</div>
+      <div class="small" id="countSub">—</div>
+    </div>
+  </div>
+
+  <div class="charts">
+    <figure class="card chart" id="chDecode"><figcaption><b>Decode speed per request</b><span class="small">tok/s · last 100 requests</span></figcaption><div class="plot"></div></figure>
+    <figure class="card chart" id="chTps"><figcaption><b>Streamed throughput</b><span class="small">tok/s · all models · 15 min</span></figcaption><div class="plot"></div></figure>
+    <figure class="card chart" id="chUtil"><figcaption><b>GPU utilisation</b><span class="small">% · 15 min</span></figcaption><div class="plot"></div></figure>
+    <figure class="card chart" id="chVram"><figcaption><b>VRAM used</b><span class="small">GiB · 15 min</span></figcaption><div class="plot"></div></figure>
+    <figure class="card chart" id="chPower"><figcaption><b>GPU power</b><span class="small">W · 15 min</span></figcaption><div class="plot"></div></figure>
+    <figure class="card chart" id="chTemp"><figcaption><b>GPU temperature</b><span class="small">°C · 15 min</span></figcaption><div class="plot"></div></figure>
+  </div>
+
+  <section>
+    <div class="section-head"><h2>Per model</h2><span class="muted">Over the requests still retained.</span></div>
+    <div class="row table-wrap"><table id="stats"><thead><tr>
+      <th>Model</th><th class="num">Requests</th><th class="num">Errors</th><th class="num">Decode avg</th><th class="num">Decode best</th>
+      <th class="num">Prefill avg</th><th class="num">TTFT avg</th><th class="num">Prompt tok</th><th class="num">Output tok</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Requests</h2>
+      <span class="spacer"></span>
+      <input id="search" placeholder="Search id, model, path" aria-label="Filter requests">
+      <select id="filter" aria-label="Request status">
+        <option value="all">All statuses</option><option value="active">Active</option>
+        <option value="completed">Completed</option><option value="error">Errors</option>
+      </select>
+      <button id="clearBtn" class="btn ghost small">Clear finished</button>
+    </div>
+    <div class="workspace row">
+      <div id="requests" class="requests" aria-label="Request list"></div>
+      <div class="detail">
+        <div id="noSel" class="empty"><strong>Inspect a request</strong>Select a request to see its input, output and timings.</div>
+        <div id="sel" hidden>
+          <div class="row-main"><code id="dTitle"></code><span class="spacer"></span><span id="dState" class="badge"></span></div>
+          <div class="small" id="dTime"></div>
+          <div class="facts">
+            <div class="fact"><span>Wall-clock</span><b id="dWall">—</b></div>
+            <div class="fact"><span>Model load</span><b id="dLoad">—</b></div>
+            <div class="fact"><span>First token</span><b id="dFirst">—</b></div>
+            <div class="fact"><span>Finish</span><b id="dFinish">—</b></div>
+            <div class="fact"><span>Prompt tokens</span><b id="dPrompt">—</b></div>
+            <div class="fact"><span>Output tokens</span><b id="dOut">—</b></div>
+            <div class="fact"><span>Prefill speed</span><b id="dPrefill">—</b></div>
+            <div class="fact"><span>Decode speed</span><b id="dDecode">—</b></div>
+          </div>
+          <div id="dError" class="error" hidden></div>
+          <div class="tabs" role="tablist">
+            <button class="btn ghost small" role="tab" data-pane="input" aria-selected="true">Input</button>
+            <button class="btn ghost small" role="tab" data-pane="output" aria-selected="false">Output</button>
+            <button class="btn ghost small" role="tab" data-pane="reasoning" aria-selected="false">Reasoning</button>
+            <button class="btn ghost small" role="tab" data-pane="response" aria-selected="false">Raw response</button>
+            <button class="btn ghost small" role="tab" data-pane="timings" aria-selected="false">Timings</button>
+            <span class="spacer"></span>
+            <button class="btn small" id="copyBtn">Copy</button>
+          </div>
+          <div class="small" id="paneNote"></div>
+          <pre id="content" class="log pane"></pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <footer class="small"><span>Last 100 requests through the <code>/v1</code> API, kept in memory until the manager restarts. Inputs and outputs stay on this machine.</span><span id="updated">Connecting…</span></footer>
+</main>
+
+<div id="tip" class="tip" hidden></div>
+<script src="/static/monitor.js"></script>
+</body>
+</html>

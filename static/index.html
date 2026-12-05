@@ -12,6 +12,7 @@
   <div id="chips" class="chips"></div>
   <div class="actions">
     <button id="comfyBtn" class="btn">ComfyUI …</button>
+    <a class="btn" href="/monitor">Monitor</a>
     <button id="apiBtn" class="btn ghost">API</button>
   </div>
 </header>
@@ -32,6 +33,31 @@
       <button id="rescanBtn" class="btn ghost small">Rescan</button>
     </div>
     <div id="library" class="list"></div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Download from Hugging Face</h2>
+      <span class="muted">Search, pick files, and they go into the right ComfyUI models folder.</span>
+      <span class="muted" id="hubToken"></span>
+    </div>
+    <form id="hubForm" class="hub-form">
+      <input id="hubQ" placeholder="Search models, e.g. qwen gguf, wan 2.2, flux lora" autocomplete="off">
+      <select id="hubKind">
+        <option value="gguf">LLM · GGUF</option><option value="llm">LLM · any format</option>
+        <option value="vision-llm">Vision LLM</option><option value="image">Text to image</option>
+        <option value="image-edit">Image edit</option><option value="video">Text to video</option>
+        <option value="image-to-video">Image to video</option><option value="lora">LoRA</option>
+        <option value="any">Anything</option>
+      </select>
+      <select id="hubSort"><option value="downloads">Most downloads</option><option value="likes">Most likes</option>
+        <option value="trendingScore">Trending</option><option value="lastModified">Recently updated</option></select>
+      <button class="btn primary">Search</button>
+      <input id="hubRepo" placeholder="or open a repo: owner/name" autocomplete="off">
+    </form>
+    <div id="hubResults" class="list"></div>
+    <div class="section-head sub"><h3>Downloads</h3><span class="muted" id="dlStorage"></span></div>
+    <div id="downloads" class="list"></div>
   </section>
 
   <section>
@@ -87,6 +113,38 @@
   </div>
   <pre id="logBody" class="log"></pre>
 </dialog>
+
+<dialog id="repoDlg" class="wide-dlg">
+  <div class="log-head"><h3 id="repoTitle">Repo</h3><a id="repoLink" class="muted" target="_blank" rel="noopener">huggingface.co ↗</a>
+    <span class="spacer"></span><button class="btn ghost small" id="closeRepo">Close</button></div>
+  <div id="repoInfo" class="muted"></div>
+  <div class="hub-opts">
+    <label>Store on <select id="repoStorage"></select></label>
+    <label>LLM folder name <input id="repoLlmName"></label>
+    <label class="check"><input type="checkbox" id="repoAll"> show non-weight files</label>
+  </div>
+  <div class="repo-files"><table><thead><tr><th></th><th>File</th><th class="num">Size</th><th>Goes to</th></tr></thead>
+    <tbody id="repoFiles"></tbody></table></div>
+  <p id="repoError" class="error"></p>
+  <div class="dlg-actions"><span class="muted" id="repoTotal"></span>
+    <button class="btn primary" id="repoDownload" disabled>Download</button></div>
+</dialog>
+
+<div id="live" class="float">
+  <div class="float-head" id="liveHead">
+    <b>Live</b><span class="muted" id="liveSub"></span><span class="spacer"></span>
+    <a class="btn ghost small" href="/monitor" title="Full monitor">↗</a>
+    <button class="btn ghost small" id="liveMin" title="Minimize">–</button>
+  </div>
+  <div class="float-body">
+    <div class="facts" id="liveFacts"></div>
+    <div class="sparks">
+      <div class="spark"><span>GPU use · 3 min</span><svg id="sparkGpu" viewBox="0 0 300 40" preserveAspectRatio="none"></svg></div>
+      <div class="spark"><span>Tokens/s · 3 min</span><svg id="sparkTps" viewBox="0 0 300 40" preserveAspectRatio="none"></svg></div>
+    </div>
+    <table class="mini"><tbody id="liveReqs"></tbody></table>
+  </div>
+</div>
 
 <dialog id="apiDlg">
   <h3>Agent API</h3>

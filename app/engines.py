@@ -160,7 +160,7 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
         if not o("spec"):
             a += ["--spec", "0"]
         if o("vision"):
-            a.append("--vision")
+            a += ["--vision", "dynamic"]   # a bare --vision is refused: the flag needs a mode
         if str(o("parallel")).strip():
             a += ["--parallel", str(o("parallel")).strip()]
         if o("reasoning_effort") != "default":

@@ -10,11 +10,13 @@ import time
 
 import httpx
 
-from . import engines, profiles, system
+from . import engines, profiles, ready, system
 from .config import LOG_DIR, RUNNING_FILE, SETTINGS, write_json
 
 log = logging.getLogger("supervisor")
 ROTATE_BYTES = 20 * 2**20
+ACTIVE = ("active", "activating", "reloading")
+LAST_FILE = RUNNING_FILE.parent / "last.json"   # the profile started last, for the model name "current"
 
 
 class Busy(Exception):
@@ -36,11 +38,13 @@ class Proc:
         self.active = 0                      # requests in flight through the proxy
         self.ready = asyncio.Event()
         self.stopping = False
+        self.phase = ""                      # what a start or stop is doing now, shown in the page
+        self.done = asyncio.Event()          # set once a stop has finished and been checked
 
     def info(self) -> dict:
         return {"slug": self.slug, "status": self.status, "error": self.error, "pid": self.popen.pid if self.popen else None,
                 "port": self.port, "gpu": self.gpu, "started_at": self.started_at, "ready_at": self.ready_at,
-                "restarts": self.restarts, "last_used": self.last_used, "active_requests": self.active,
+                "restarts": self.restarts, "last_used": self.last_used, "active_requests": self.active, "phase": self.phase,
                 "argv": self.argv}
 
 
@@ -49,6 +53,7 @@ class Supervisor:
         self.procs: dict[str, Proc] = {}
         self.gpu_lock = asyncio.Lock()
         self.events: list[dict] = []          # recent actions, shown in the page
+        self.units: dict[str, dict] = {}      # systemd units started/stopped here: action, detail, error
 
     # ---------- bookkeeping ----------
     def note(self, msg: str) -> None:
@@ -85,6 +90,21 @@ class Supervisor:
         p = self.procs.get(slug)
         return p.status if p else "stopped"
 
+    def current_slug(self) -> str | None:
+        """The model name "current": the loaded model (the most recently used if several), else the one started
+        last, else settings' default_profile."""
+        live = [p for p in self.procs.values() if p.status in ("starting", "running") and profiles.get(p.slug)]
+        if live:
+            return max(live, key=lambda p: p.last_used).slug
+        try:
+            slug = json.loads(LAST_FILE.read_text()).get("slug")
+        except (OSError, ValueError, AttributeError):
+            slug = None
+        for s in (slug, SETTINGS.get("default_profile")):
+            if s and profiles.get(s):
+                return s
+        return None
+
     def running_gpu(self) -> list[Proc]:
         return [p for p in self.procs.values() if p.gpu and p.status in ("starting", "running")]
 
@@ -111,12 +131,24 @@ class Supervisor:
                 await self.stop(other.slug, reason=f"GPU needed by {slug}")
                 freed = True
         for unit in SETTINGS["comfyui_units"] + SETTINGS["gpu_conflict_units"]:
-            if await system.unit_state(unit) in ("active", "activating", "reloading"):
-                rc, out = await system.systemctl("stop", unit)
-                self.note(f"systemctl stop {unit} for {slug}" + ("" if rc == 0 else f" failed: {out}"))
+            if await system.unit_state(unit) in ACTIVE:
+                await self.unit_stop(unit, reason=f"GPU needed by {slug}")
                 freed = True
         if freed:
             await self._wait_vram()
+        # a GPU job started outside the manager (a benchmark, an eval, a hand-run server) is not stopped: wait it out
+        g = await system.gpu()
+        foreign = [p for p in (g or {}).get("procs", []) if p["mib"] >= SETTINGS.get("foreign_gpu_mib", 2048)]
+        if foreign:
+            top = max(foreign, key=lambda p: p["mib"])
+            raise Busy(f"GPU memory held outside the manager: {top['mib']} MiB by pid {top['pid']} ({top['cmd'][:80]})")
+
+    async def _drain(self, proc, timeout: float = 120.0) -> None:
+        """Let in-flight requests finish before the GPU leaves: a client mid-stream (an agent turn
+        through the :8600 proxy) otherwise loses its engine under it and the turn fails."""
+        deadline = time.time() + timeout
+        while proc.active > 0 and time.time() < deadline:
+            await asyncio.sleep(1)
 
     async def yield_gpu(self, reason: str = "GPU yield requested") -> list[str]:
         stopped = []
@@ -139,7 +171,9 @@ class Supervisor:
                                       stdin=subprocess.DEVNULL, start_new_session=True)
         fh.close()
         proc.status, proc.error, proc.started_at, proc.ready_at = "starting", "", time.time(), None
+        proc.phase = "process started"
         proc.ready.clear()
+        proc.done.clear()
         proc.stopping = False
         self._save_running()
         asyncio.create_task(self._watch_health(proc, engines.load()[p["engine"]].get("health", "/health")))
@@ -152,11 +186,20 @@ class Supervisor:
         if missing:
             raise ValueError("file missing: " + ", ".join(missing))
         cur = self.procs.get(slug)
+        if cur and cur.status == "stopping":
+            await cur.done.wait()              # a stop in progress finishes first, else two engines share the port
         if cur and cur.status in ("starting", "running"):
             return cur
         argv, _, _ = engines.build(p)
         if p["gpu"]:
             async with self.gpu_lock:
+                # several requests for a stopped model all reach here; the first one in starts it, the rest
+                # must find that start (else each spawns its own engine on the same port and the last overwrites it)
+                cur = self.procs.get(slug)
+                if cur and cur.status == "stopping":
+                    await cur.done.wait()
+                if cur and cur.status in ("starting", "running"):
+                    return cur
                 await self.claim_gpu(slug)
                 proc = Proc(p, argv)
                 self.procs[slug] = proc
@@ -166,52 +209,220 @@ class Supervisor:
             self.procs[slug] = proc
             self._spawn(p, proc)
         self.note(f"started {slug} on port {p['port']}")
+        write_json(LAST_FILE, {"slug": slug, "t": time.time()})
         return proc
 
     async def _watch_health(self, proc: Proc, path: str) -> None:
+        """Ready means checked, not just "the port answers": the health reply must not say it is still loading,
+        then a one-token request must come back. Same for every engine."""
+        popen = proc.popen                     # a crash restart spawns a new process with its own watcher
+        alive = lambda: proc.popen is popen and popen.poll() is None and not proc.stopping
         deadline = time.time() + SETTINGS["health_timeout_s"]
-        async with httpx.AsyncClient(timeout=5) as c:
-            while time.time() < deadline and proc.popen and proc.popen.poll() is None and not proc.stopping:
-                try:
-                    r = await c.get(f"http://127.0.0.1:{proc.port}{path}")
-                    if r.status_code == 200:
-                        proc.status, proc.ready_at = "running", time.time()
-                        proc.last_used = proc.ready_at      # idle time counts from when it is ready
-                        proc.ready.set()
-                        self.note(f"{proc.slug} is ready ({proc.ready_at - proc.started_at:.0f} s)")
-                        return
-                except httpx.HTTPError:
-                    pass
+        base = f"http://127.0.0.1:{proc.port}"
+        last = "health"
+        async with httpx.AsyncClient() as c:
+            while time.time() < deadline and alive():
+                st, detail = await ready.health(c, base, path)
+                if st == ready.OK:
+                    proc.phase = "checking: test request"
+                    st, detail = await ready.probe(c, base, proc.slug, deadline - time.time())
+                if not alive():
+                    return
+                if st == ready.FAILED:
+                    proc.status, proc.error, proc.phase = "failed", detail, ""
+                    proc.ready.set()
+                    self.note(f"{proc.slug} failed to start: {detail}")
+                    return
+                if st == ready.OK:
+                    proc.status, proc.ready_at, proc.phase = "running", time.time(), ""
+                    proc.last_used = proc.ready_at      # idle time counts from when it is ready
+                    proc.ready.set()
+                    self.note(f"{proc.slug} is ready ({proc.ready_at - proc.started_at:.0f} s; checked: {detail})")
+                    return
+                proc.phase = last = detail
                 await asyncio.sleep(2)
-        if proc.popen and proc.popen.poll() is None and not proc.stopping:
-            proc.status, proc.error = "failed", "did not become ready in time"
+        if alive():
+            proc.status, proc.error, proc.phase = "failed", f"not ready after {SETTINGS['health_timeout_s']} s (last: {last})", ""
             proc.ready.set()
+            self.note(f"{proc.slug} failed: {proc.error}")
 
     async def stop(self, slug: str, reason: str = "stop requested") -> None:
+        """Stopped means checked: every process of the engine is gone and its port is closed."""
         proc = self.procs.get(slug)
         if not proc or not proc.popen:
             return
-        proc.stopping = True
+        if proc.status == "stopping":
+            await proc.done.wait()
+            return
+        if proc.status == "stopped" and proc.popen.poll() is not None:
+            return
         proc.status = "stopping"
-        if proc.popen.poll() is None:
-            try:
-                os.killpg(proc.popen.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-            for _ in range(60):
-                if proc.popen.poll() is not None:
-                    break
-                await asyncio.sleep(0.5)
+        proc.done.clear()
+        try:
+            if proc.active:
+                proc.phase = f"waiting for {proc.active} request(s) to finish"
+            await self._drain(proc)
+            proc.stopping = True
+            proc.phase = "stopping the process"
+            pgid = proc.popen.pid
             if proc.popen.poll() is None:
                 try:
-                    os.killpg(proc.popen.pid, signal.SIGKILL)
+                    os.killpg(pgid, signal.SIGTERM)
                 except ProcessLookupError:
                     pass
+                for _ in range(60):
+                    if proc.popen.poll() is not None:
+                        break
+                    await asyncio.sleep(0.5)
+            proc.phase = "checking: processes gone, port closed"
+            left, port_open = [], False
+            for i in range(40):
+                left = ready.group_pids(pgid)
+                port_open = await ready.port_open(proc.port)
+                if not left and not port_open and proc.popen.poll() is not None:
+                    break
+                if i in (0, 20):               # SIGTERM was not enough (or a child outlived the leader)
+                    try:
+                        os.killpg(pgid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                await asyncio.sleep(0.5)
+            self._save_running()
+            if left or port_open:
+                proc.status = "failed"
+                proc.error = "stop not confirmed: " + (f"pids {left} still running" if left else f"port {proc.port} still open")
+                self.note(f"{slug}: {proc.error}")
+            else:
+                proc.status = "stopped"
+                self.note(f"stopped {slug} ({reason}; checked: processes gone, port closed)")
+        finally:
+            proc.phase = ""
+            proc.ready.set()
+            proc.done.set()
+
+    # ---------- systemd units: ComfyUI and the older LLM services ----------
+    async def _unit_check(self, unit: str, kind: str, full: bool, timeout: float = 30) -> tuple[str, str]:
+        """ComfyUI: its API answers. An LLM unit: the port it listens on answers health without "loading", and on a
+        start (full) a one-token request comes back."""
+        async with httpx.AsyncClient() as c:
+            if kind == "comfyui":
+                try:
+                    r = await c.get(SETTINGS["comfyui_url"] + "/system_stats", timeout=3)
+                    if r.status_code == 200:
+                        return ready.OK, "ComfyUI API answers"
+                except httpx.HTTPError:
+                    pass
+                return ready.WAIT, "waiting for ComfyUI to answer"
+            svc = next((s for s in SETTINGS["system_services"] if s["unit"] == unit), {})
+            ports = [svc["port"]] if svc.get("port") else ready.listening_ports(await system.unit_pids(unit))
+            if not ports:
+                return ready.WAIT, "waiting for the server to listen"
+            st, detail = ready.WAIT, "waiting for the port to answer"
+            for port in ports:                 # a server may open more than one port; the API one answers /v1/models
+                base = f"http://127.0.0.1:{port}"
+                st, detail = await ready.health(c, base, "/v1/models")
+                if st != ready.OK:
+                    continue
+                if not full:
+                    return st, detail
+                return await ready.probe(c, base, await ready.first_model(c, base), timeout)
+            return st, detail
+
+    async def unit_status(self, unit: str, kind: str) -> dict:
+        us = await system.unit_state(unit)
+        u = self.units.get(unit, {})
+        action, err, detail = u.get("action"), u.get("error", ""), u.get("detail", "")
+        if action in ("starting", "stopping"):
+            st = action
+        elif us in ACTIVE:
+            res, detail = await self._unit_check(unit, kind, full=False)
+            st = "running" if res == ready.OK else "failed" if res == ready.FAILED or err else "starting"
+        elif us == "failed":
+            st, detail = "failed", "the service failed; see its logs"
+        else:
+            st, detail = "stopped", ""
+        return {"unit": unit, "status": st, "unit_state": us, "detail": detail, "error": err}
+
+    async def unit_start(self, unit: str, kind: str, wait: bool = False) -> bool:
+        """systemctl start, then a background check marks it running once it really serves.
+        With wait, returns only then (False if it failed or timed out)."""
+        u = self.units.setdefault(unit, {})
+        if u.get("action") == "starting":
+            return await asyncio.shield(u["task"]) if wait else True
+        u.update(action="starting", error="", detail="systemctl start")
+        rc, out = await system.systemctl("start", unit)
+        self.note(f"systemctl start {unit}" + ("" if rc == 0 else f" failed: {out}"))
+        if rc != 0:
+            u.update(action=None, error=out)
+            return False
+        u["task"] = asyncio.create_task(self._unit_wait_ready(unit, kind))
+        return await asyncio.shield(u["task"]) if wait else True
+
+    async def _unit_wait_ready(self, unit: str, kind: str) -> bool:
+        u = self.units[unit]
+        t0 = time.time()
+        timeout = SETTINGS["comfyui_start_timeout_s"] if kind == "comfyui" else SETTINGS["health_timeout_s"]
+        while time.time() - t0 < timeout:
+            if u.get("action") != "starting":      # stopped meanwhile
+                return False
+            us = await system.unit_state(unit)
+            if us in ("failed", "inactive"):
+                u.update(action=None, error=f"the service is {us} after start; see its logs")
+                self.note(f"{unit} did not start: {u['error']}")
+                return False
+            if us == "active":
+                res, detail = await self._unit_check(unit, kind, full=True, timeout=timeout - (time.time() - t0))
+                if u.get("action") != "starting":
+                    return False
+                if res == ready.OK:
+                    u.update(action=None, detail="")
+                    self.note(f"{unit} is running ({time.time() - t0:.0f} s; checked: {detail})")
+                    return True
+                if res == ready.FAILED:
+                    u.update(action=None, error=detail)
+                    self.note(f"{unit} failed: {detail}")
+                    return False
+                u["detail"] = detail
+            else:
+                u["detail"] = f"systemd: {us}"
+            await asyncio.sleep(2)
+        u.update(action=None, error=f"not ready after {timeout} s (last: {u.get('detail', '')})")
+        self.note(f"{unit} failed: {u['error']}")
+        return False
+
+    async def unit_stop(self, unit: str, reason: str) -> bool:
+        """systemctl stop, then check: unit inactive, its processes gone, the ports they listened on closed."""
+        u = self.units.setdefault(unit, {})
+        if u.get("action") == "stopping":
+            while u.get("action") == "stopping":
                 await asyncio.sleep(1)
-        proc.status = "stopped"
-        proc.ready.set()
-        self._save_running()
-        self.note(f"stopped {slug} ({reason})")
+            return not u.get("error")
+        pids = await system.unit_pids(unit)
+        ports = ready.listening_ports(pids)
+        u.update(action="stopping", error="", detail="systemctl stop")
+        try:
+            rc, out = await system.systemctl("stop", unit)
+            self.note(f"systemctl stop {unit} ({reason})" + ("" if rc == 0 else f" failed: {out}"))
+            if rc != 0:
+                u["error"] = out
+                return False
+            u["detail"] = "checking: service inactive, processes gone, port closed"
+            deadline = time.monotonic() + 60
+            while True:
+                us = await system.unit_state(unit)
+                left = [p for p in pids if ready.pid_alive(p)]
+                still = [p for p in ports if await ready.port_open(p)]
+                if us not in ACTIVE and not left and not still:
+                    break
+                if time.monotonic() > deadline:
+                    u["error"] = f"stop not confirmed: unit {us}, pids {left}, open ports {still}"
+                    self.note(f"{unit}: {u['error']}")
+                    return False
+                await asyncio.sleep(1)
+            self.note(f"{unit} stopped (checked: service inactive, processes gone, port closed)")
+            return True
+        finally:
+            u.update(action=None, detail="")
 
     async def ensure(self, slug: str) -> Proc:
         """For the API: start the model if needed (waiting out a render) and wait until it answers."""

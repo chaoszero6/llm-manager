@@ -32,6 +32,8 @@ DEFAULT_SETTINGS = {
     # ComfyUI is only ever controlled with systemctl
     "comfyui_units": ["comfyui.service", "comfyui-shared.service"],
     "comfyui_url": "http://127.0.0.1:8188",
+    # ComfyUI counts as running once its API answers; it is marked failed if that takes longer than this
+    "comfyui_start_timeout_s": 300,
     # older LLM services shown in the page (start/stop/logs only); gpu=true ones are stopped before a GPU model starts
     "system_services": [
         {"unit": "fast27-uncensored.service", "gpu": True},
@@ -47,6 +49,11 @@ DEFAULT_SETTINGS = {
         "qwen3.8-27b-q6kus-cuda.service", "qwen3.8-27b-q8us-cuda.service", "qwen3.8-27b-q6kxl-unsloth-cuda.service",
         "llama-qwen35-35b-unc.service", "lfm25-24b-q8-cuda.service",
     ],
+    # Hugging Face downloads: files go into ComfyUI's model folders. On "hdd" the bytes are stored under
+    # download_store_hdd/<folder>/ and a link is put in the ComfyUI folder; on "ssd" they go there directly.
+    "comfy_models_root": "/opt/comfyui/models",
+    "download_store_hdd": "/mnt/ChaosWares1/models",
+    "download_min_free_gb": 10,
     "vram_free_mib": 1500,
     "health_timeout_s": 900,
     "max_restarts": 3,

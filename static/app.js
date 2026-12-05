@@ -27,10 +27,15 @@ function renderStatus(s) {
   for (const d of s.disks) chips.push(`<span class="chip">${d.path === "/" ? "SSD" : "HDD"} ${d.free_gb} GB free</span>`);
   if (s.render) chips.push(`<span class="chip bad">${esc(s.render)}</span>`);
   $("#chips").innerHTML = chips.join("");
-  const comfy = Object.values(s.comfyui)[0];
-  const on = comfy === "active" || comfy === "activating";
+  // checked state: "running" only once ComfyUI's API answers, "stopped" only once its processes are gone
+  const cs = Object.values(s.comfyui_status || {})[0] || { status: "stopped" };
+  const on = cs.status === "running" || cs.status === "starting";
   const btn = $("#comfyBtn");
-  btn.textContent = on ? "ComfyUI: running · Stop" : "ComfyUI: stopped · Start";
+  btn.textContent = { running: "ComfyUI: running · Stop", starting: "ComfyUI: starting… · Stop", stopping: "ComfyUI: stopping…",
+                      failed: "ComfyUI: failed · Start" }[cs.status] || "ComfyUI: stopped · Start";
+  btn.disabled = cs.status === "stopping";
+  btn.title = [cs.detail, cs.error].filter(Boolean).join(" — ");
+  btn.className = "btn" + (cs.status === "starting" || cs.status === "stopping" ? " pending" : cs.status === "failed" ? " danger" : "");
   btn.dataset.on = on ? "1" : "";
   $("#events").innerHTML = s.events.slice().reverse().map((e) => `<div>${new Date(e.t * 1000).toLocaleTimeString()} — ${esc(e.msg)}</div>`).join("") || '<div>Nothing yet.</div>';
 }
@@ -61,6 +66,220 @@ $("#apiBtn").onclick = async () => {
 };
 $("#closeApi").onclick = () => $("#apiDlg").close();
 
+// ---------------- live panel ----------------
+const fmt = (v, d = 0, unit = "") => (v === null || v === undefined ? "—" : Number(v).toFixed(d) + unit);
+
+function spark(el, vals, max) {
+  const v = vals.map((x) => (x === null || x === undefined ? 0 : x));
+  if (v.length < 2) { el.innerHTML = ""; return; }
+  const m = max || Math.max(1, ...v);
+  const pts = v.map((x, i) => `${((i / (v.length - 1)) * 300).toFixed(1)},${(39 - (x / m) * 37).toFixed(1)}`).join(" ");
+  el.innerHTML = `<polyline points="${pts}" fill="none" stroke="var(--accent)" stroke-width="1.5" vector-effect="non-scaling-stroke"/>`;
+}
+
+function renderLive(m) {
+  const last = m.samples[m.samples.length - 1] || {};
+  const live = state.profiles.filter((p) => ["starting", "running", "stopping"].includes(p.status));
+  const cs = Object.values((state.status && state.status.comfyui_status) || {})[0];
+  const loaded = live.map((p) => `${esc(p.slug)} <span class="badge ${esc(p.status)}">${esc(p.status)}</span>`)
+    .concat(cs && cs.status !== "stopped" ? [`ComfyUI <span class="badge ${esc(cs.status)}">${esc(cs.status)}</span>`] : []);
+  const facts = [
+    ["GPU", `${fmt(last.util, 0, "%")} · ${fmt(last.power_w, 0, " W")} · ${fmt(last.temp_c, 0, "°C")}`],
+    ["VRAM", last.vram_gib != null ? `${fmt(last.vram_gib, 1)} / ${fmt(last.vram_total_gib, 0)} GiB` : "—"],
+    ["Tokens/s now", fmt(last.tps, 1)],
+    ["Requests", `${m.active} active · ${m.served} served`],
+  ];
+  $("#liveFacts").innerHTML = facts.map(([k, v]) => `<div class="fact"><span>${k}</span><b>${v}</b></div>`).join("")
+    + `<div class="fact wide"><span>Loaded</span><b>${loaded.join(" ") || "nothing"}</b></div>`;
+  // the title bar alone (minimized) still says what matters
+  $("#liveSub").textContent = `GPU ${fmt(last.util, 0, "%")} · ${fmt(last.vram_gib, 1, " GiB")}` +
+    (m.active ? ` · ${m.active} running · ${fmt(last.tps, 0)} tok/s` : " · idle");
+  spark($("#sparkGpu"), m.samples.map((x) => x.util), 100);
+  spark($("#sparkTps"), m.samples.map((x) => x.tps));
+  $("#liveReqs").innerHTML = m.recent.slice(0, 5).map((r) => `<tr title="${esc(r.error || "")}">
+      <td class="muted">${ago(r.started_at)}</td><td class="clip">${esc(r.profile || r.model)}</td>
+      <td><span class="badge ${esc(r.state)}">${esc(r.state)}</span></td>
+      <td class="num">${fmt(r.decode_tps, 1)} t/s</td><td class="num">${fmt(r.wallclock_s, 1, " s")}</td></tr>`).join("")
+    || '<tr><td class="muted">No requests yet.</td></tr>';
+}
+
+// a floating window: drag it by its title bar, minimize it to the title bar; both are remembered
+(function floatingLive() {
+  const win = $("#live"), head = $("#liveHead"), minBtn = $("#liveMin");
+  const place = (x, y) => {
+    x = Math.max(4, Math.min(window.innerWidth - win.offsetWidth - 4, x));
+    y = Math.max(4, Math.min(window.innerHeight - win.offsetHeight - 4, y));
+    Object.assign(win.style, { left: x + "px", top: y + "px", right: "auto", bottom: "auto" });
+  };
+  const setMin = (on) => { win.classList.toggle("min", on); minBtn.textContent = on ? "+" : "–"; minBtn.title = on ? "Expand" : "Minimize"; };
+  setMin(localStorage.getItem("liveMin") === "1");
+  const pos = JSON.parse(localStorage.getItem("livePos") || "null");
+  if (pos) requestAnimationFrame(() => place(pos.x, pos.y));
+  minBtn.onclick = () => {
+    setMin(!win.classList.contains("min"));
+    localStorage.setItem("liveMin", win.classList.contains("min") ? "1" : "0");
+    if (win.style.left) { const r = win.getBoundingClientRect(); place(r.left, r.top); }
+  };
+  let drag = null;
+  head.addEventListener("pointerdown", (e) => {
+    if (e.target.closest("a, button")) return;
+    const r = win.getBoundingClientRect();
+    drag = { dx: e.clientX - r.left, dy: e.clientY - r.top };
+    head.setPointerCapture(e.pointerId);
+  });
+  head.addEventListener("pointermove", (e) => { if (drag) place(e.clientX - drag.dx, e.clientY - drag.dy); });
+  head.addEventListener("pointerup", () => {
+    if (!drag) return;
+    drag = null;
+    const r = win.getBoundingClientRect();
+    localStorage.setItem("livePos", JSON.stringify({ x: r.left, y: r.top }));
+  });
+  window.addEventListener("resize", () => { if (win.style.left) { const r = win.getBoundingClientRect(); place(r.left, r.top); } });
+})();
+
+// ---------------- Hugging Face ----------------
+const count = (n) => (n == null ? "—" : n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n));
+const since = (iso) => { if (!iso) return ""; const d = (Date.now() - Date.parse(iso)) / 86400e3; return d < 1 ? "today" : d < 60 ? Math.round(d) + " d ago" : Math.round(d / 30) + " mo ago"; };
+const dur = (s) => (s < 90 ? s + " s" : s < 5400 ? Math.round(s / 60) + " min" : (s / 3600).toFixed(1) + " h");
+const ACTIVE_DL = ["queued", "downloading", "verifying"];
+const hubState = { repo: null, folders: [], storage: [] };
+
+$("#hubForm").onsubmit = async (ev) => {
+  ev.preventDefault();
+  const repo = $("#hubRepo").value.trim();
+  if (repo) { $("#hubRepo").value = ""; return openRepo(repo); }
+  $("#hubResults").innerHTML = '<div class="row muted">Searching…</div>';
+  try {
+    const q = new URLSearchParams({ q: $("#hubQ").value.trim(), kind: $("#hubKind").value, sort: $("#hubSort").value });
+    const list = await api("GET", "/api/hub/search?" + q);
+    $("#hubResults").innerHTML = list.map((m) => `<div class="row"><div class="row-main">
+        <div class="row-title">${esc(m.id)}<div class="row-sub">${esc(m.pipeline || "")} ${m.tags.slice(0, 6).map((t) => `<span class="badge">${esc(t)}</span>`).join(" ")}</div></div>
+        ${m.gated ? '<span class="badge downloading">gated</span>' : ""}
+        <span class="muted">↓ ${count(m.downloads)} · ♥ ${count(m.likes)} · ${since(m.updated)}</span>
+        <span class="spacer"></span><button class="btn small" data-repo="${esc(m.id)}">Files</button></div></div>`).join("")
+      || '<div class="row muted">Nothing found.</div>';
+  } catch (e) { $("#hubResults").innerHTML = `<div class="row error">${esc(e.message)}</div>`; }
+};
+$("#hubResults").onclick = (ev) => { const b = ev.target.closest("button[data-repo]"); if (b) openRepo(b.dataset.repo); };
+
+async function openRepo(id) {
+  $("#repoTitle").textContent = id;
+  $("#repoLink").href = "https://huggingface.co/" + id;
+  $("#repoFiles").innerHTML = '<tr><td colspan="4" class="muted">Loading the file list…</td></tr>';
+  $("#repoError").textContent = $("#repoInfo").textContent = "";
+  $("#repoDownload").disabled = true;
+  $("#repoDlg").showModal();
+  try {
+    const [r, d] = await Promise.all([api("GET", "/api/hub/repo?id=" + encodeURIComponent(id)), api("GET", "/api/downloads")]);
+    Object.assign(hubState, { repo: r, folders: d.folders, storage: d.storage });
+    $("#repoInfo").textContent = [r.pipeline, r.gated ? `gated · ${r.has_token ? "token set" : "no token"}` : "", ...r.tags.slice(0, 8)].filter(Boolean).join(" · ");
+    if (r.denied) $("#repoError").textContent = r.denied;
+    $("#repoStorage").innerHTML = d.storage.map((s) => `<option value="${s.key}">${s.key.toUpperCase()} · ${esc(s.path)} · ${s.free_gb} GB free</option>`).join("");
+    $("#repoLlmName").value = r.name;
+    renderRepoFiles();
+  } catch (e) { $("#repoFiles").innerHTML = ""; $("#repoError").textContent = e.message; }
+}
+
+const llmFolder = () => "llm/" + ($("#repoLlmName").value.trim() || hubState.repo.name);
+function folderOptions(sel) {
+  return [llmFolder(), ...hubState.folders.filter((f) => f !== "llm")]
+    .map((f) => `<option ${f === sel ? "selected" : ""}>${esc(f)}</option>`).join("");
+}
+
+function renderRepoFiles() {
+  const r = hubState.repo; if (!r) return;
+  const picked = new Set([...document.querySelectorAll("#repoFiles tr[data-i]")].filter((tr) => tr.querySelector("[data-pick]").checked).map((tr) => tr.dataset.i));
+  const all = $("#repoAll").checked;
+  $("#repoFiles").innerHTML = r.items.map((g, i) => {
+    if (!g.folder && !all) return "";
+    const folder = !g.folder || g.folder.startsWith("llm/") ? llmFolder() : g.folder;
+    return `<tr data-i="${i}"><td><input type="checkbox" data-pick ${picked.has(String(i)) ? "checked" : ""}></td>
+      <td><code>${esc(g.label)}</code>${g.parts > 1 ? ` <span class="badge">${g.parts} parts</span>` : ""}${g.role ? ` <span class="badge">${g.role}</span>` : ""}</td>
+      <td class="num">${gb(g.size)}</td><td><select data-folder>${folderOptions(folder)}</select></td></tr>`;
+  }).join("") || '<tr><td colspan="4" class="muted">No weight files here. Tick “show non-weight files” to see the rest.</td></tr>';
+  updateRepoTotal();
+}
+
+function updateRepoTotal() {
+  let n = 0, size = 0;
+  document.querySelectorAll("#repoFiles tr[data-i]").forEach((tr) => {
+    if (tr.querySelector("[data-pick]").checked) { const g = hubState.repo.items[+tr.dataset.i]; n += g.parts; size += g.size; }
+  });
+  $("#repoTotal").textContent = n ? `${n} file${n > 1 ? "s" : ""} · ${gb(size)}` : "";
+  $("#repoDownload").disabled = !n;
+}
+
+$("#repoFiles").addEventListener("change", (ev) => {
+  const box = ev.target.closest("[data-pick]");
+  if (box && box.checked) {
+    // an LLM GGUF picked: also pick the repo's vision file (mmproj) if it has one and none is picked yet
+    const g = hubState.repo.items[+box.closest("tr").dataset.i];
+    const rows = [...document.querySelectorAll("#repoFiles tr[data-i]")];
+    const mm = rows.filter((tr) => hubState.repo.items[+tr.dataset.i].role === "mmproj");
+    if (!g.role && g.folder && g.folder.startsWith("llm/") && mm.length && !mm.some((tr) => tr.querySelector("[data-pick]").checked)) {
+      const best = mm.find((tr) => /bf16|f16/i.test(hubState.repo.items[+tr.dataset.i].label)) || mm[0];
+      best.querySelector("[data-pick]").checked = true;
+    }
+  }
+  updateRepoTotal();
+});
+$("#repoAll").onchange = renderRepoFiles;
+$("#repoLlmName").addEventListener("input", () => {
+  document.querySelectorAll("#repoFiles [data-folder]").forEach((sel) => {
+    const was = sel.value.startsWith("llm/");
+    sel.options[0].value = sel.options[0].textContent = llmFolder();
+    if (was) sel.value = llmFolder();
+  });
+});
+$("#closeRepo").onclick = () => $("#repoDlg").close();
+
+$("#repoDownload").onclick = async () => {
+  const files = [];
+  document.querySelectorAll("#repoFiles tr[data-i]").forEach((tr) => {
+    if (!tr.querySelector("[data-pick]").checked) return;
+    const g = hubState.repo.items[+tr.dataset.i], folder = tr.querySelector("[data-folder]").value;
+    for (const path of g.paths) files.push({ path, folder });
+  });
+  $("#repoDownload").disabled = true;
+  try {
+    await api("POST", "/api/downloads", { repo: hubState.repo.id, storage: $("#repoStorage").value, files });
+    $("#repoDlg").close();
+    loadDownloads();
+  } catch (e) { $("#repoError").textContent = e.message; $("#repoDownload").disabled = false; }
+};
+
+let dlTimer = null;
+async function loadDownloads() {
+  clearTimeout(dlTimer);
+  let d;
+  try { d = await api("GET", "/api/downloads"); } catch { dlTimer = setTimeout(loadDownloads, 15000); return; }
+  $("#dlStorage").textContent = d.storage.map((s) => `${s.key.toUpperCase()} ${s.free_gb} GB free`).join(" · ");
+  $("#hubToken").textContent = d.has_token ? "Token set: gated repos work once you accept their terms." : "No token: gated repos will fail.";
+  $("#downloads").innerHTML = d.items.slice().reverse().map((it) => {
+    const pct = it.size ? Math.min(100, (100 * it.done) / it.size) : 0;
+    const eta = it.speed > 0 ? Math.round((it.size - it.done) / it.speed) : null;
+    const acts = ACTIVE_DL.includes(it.status) ? '<button class="btn small" data-dl="cancel">Cancel</button>'
+      : it.status === "done" ? '<button class="btn small ghost" data-dl="remove" title="Take it off this list; the file stays">Clear</button>'
+      : '<button class="btn small" data-dl="resume">Resume</button><button class="btn small ghost danger" data-dl="remove" title="Delete the partly downloaded file">Remove</button>';
+    return `<div class="row" data-id="${esc(it.id)}" data-status="${esc(it.status)}"><div class="row-main">
+        <div class="row-title">${esc(it.name)}<div class="row-sub">${esc(it.repo)} → ${esc(it.folder)} · ${it.storage.toUpperCase()}</div></div>
+        <span class="badge ${esc(it.status)}">${esc(it.status)}</span>
+        <span class="muted">${it.status === "done" ? gb(it.size) : `${gb(it.done)} / ${gb(it.size)} · ${pct.toFixed(0)}%`}${it.status === "downloading" && it.speed ? ` · ${(it.speed / 1e6).toFixed(0)} MB/s${eta != null ? " · " + dur(eta) + " left" : ""}` : ""}</span>
+        <span class="spacer"></span>${acts}</div>
+        ${it.status !== "done" ? `<div class="progress"><i style="width:${pct.toFixed(1)}%"></i></div>` : ""}
+        ${it.error ? `<div class="error">${esc(it.error)}</div>` : ""}</div>`;
+  }).join("") || '<div class="row muted">No downloads yet.</div>';
+  dlTimer = setTimeout(loadDownloads, d.items.some((i) => ACTIVE_DL.includes(i.status)) ? 2000 : 15000);
+}
+$("#downloads").onclick = async (ev) => {
+  const b = ev.target.closest("button[data-dl]"); if (!b) return;
+  const row = b.closest("[data-id]");
+  if (b.dataset.dl === "remove" && row.dataset.status !== "done" && !confirm("Delete the partly downloaded file?")) return;
+  b.disabled = true;
+  try { await api("POST", `/api/downloads/${row.dataset.id}/${b.dataset.dl}`); } catch (e) { alert(e.message); }
+  loadDownloads();
+};
+
 // ---------------- profiles ----------------
 function engineLabel(key) { const e = state.engines.find((x) => x.key === key); return e ? e.label : key; }
 
@@ -70,7 +289,8 @@ function renderProfiles() {
   el.innerHTML = state.profiles.map((p) => {
     const rt = p.runtime;
     const st = p.missing.length ? "missing" : p.status;
-    const busy = p.status === "starting" || p.status === "running";
+    const busy = p.status === "starting" || p.status === "running" || p.status === "stopping";
+    const phase = rt && rt.phase && (p.status === "starting" || p.status === "stopping") ? ` · ${esc(rt.phase)}` : "";
     const extras = [p.mmproj ? "vision" : "", p.draft ? "MTP/draft" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
     const info = rt && busy ? ` · up ${ago(rt.started_at)}${rt.restarts ? ` · ${rt.restarts} restarts` : ""}${rt.active_requests ? ` · ${rt.active_requests} active` : ""}` : "";
     return `<div class="row" data-slug="${esc(p.slug)}">
@@ -79,9 +299,10 @@ function renderProfiles() {
         <span class="badge ${esc(st)}">${esc(st)}</span>
         <span class="badge">${esc(engineLabel(p.engine))}</span>
         <span class="badge">${p.gpu ? "GPU" : "CPU"}</span> ${extras}
-        <span class="muted">:${p.port}${info}</span>
+        <span class="muted">:${p.port}${info}${phase}</span>
         <span class="spacer"></span>
-        ${busy ? `<button class="btn small" data-act="stop">Stop</button><button class="btn small ghost" data-act="restart">Restart</button>`
+        ${p.status === "stopping" ? `<button class="btn small" disabled>Stopping…</button>`
+          : busy ? `<button class="btn small" data-act="stop">Stop</button><button class="btn small ghost" data-act="restart">Restart</button>`
                : `<button class="btn small primary" data-act="start" ${p.missing.length ? "disabled" : ""}>Start</button>`}
         <button class="btn small ghost" data-act="logs">Logs</button>
         <button class="btn small ghost" data-act="edit">Edit</button>
@@ -137,13 +358,25 @@ $("#library").onclick = (ev) => {
 $("#rescanBtn").onclick = async () => { state.models = await api("GET", "/api/models?rescan=true"); renderLibrary(); };
 
 // ---------------- services ----------------
+let servicesTimer = null;
 async function loadServices() {
   const list = await api("GET", "/api/system-services");
-  $("#services").innerHTML = list.map((s) => `<div class="row" data-unit="${esc(s.unit)}"><div class="row-main">
-      <div class="row-title">${esc(s.unit)}</div><span class="badge ${esc(s.state)}">${esc(s.state)}</span>
-      <span class="badge">${s.gpu ? "GPU" : "CPU"}</span><span class="spacer"></span>
-      ${s.state === "active" ? '<button class="btn small" data-v="stop">Stop</button>' : '<button class="btn small" data-v="start">Start</button>'}
-      <button class="btn small ghost" data-v="logs">Logs</button></div></div>`).join("") || '<div class="row muted">None installed.</div>';
+  // status is checked: "running" only once the server answers a test request, "stopped" once its processes are gone
+  $("#services").innerHTML = list.map((s) => {
+    const st = s.status || s.state;
+    const btn = st === "stopping" ? '<button class="btn small" disabled>Stopping…</button>'
+      : st === "running" || st === "starting" ? '<button class="btn small" data-v="stop">Stop</button>'
+      : '<button class="btn small" data-v="start">Start</button>';
+    return `<div class="row" data-unit="${esc(s.unit)}"><div class="row-main">
+      <div class="row-title">${esc(s.unit)}</div><span class="badge ${esc(st)}">${esc(st)}</span>
+      <span class="badge">${s.gpu ? "GPU" : "CPU"}</span>
+      ${s.detail && st !== "running" ? `<span class="muted">${esc(s.detail)}</span>` : ""}<span class="spacer"></span>
+      ${btn}<button class="btn small ghost" data-v="logs">Logs</button></div>
+      ${s.error ? `<div class="error">${esc(s.error)}</div>` : ""}</div>`;
+  }).join("") || '<div class="row muted">None installed.</div>';
+  // follow a start or stop closely until it is checked done
+  clearTimeout(servicesTimer);
+  if (list.some((s) => s.status === "starting" || s.status === "stopping")) servicesTimer = setTimeout(loadServices, 3000);
 }
 $("#services").onclick = async (ev) => {
   const b = ev.target.closest("button[data-v]"); if (!b) return;
@@ -279,6 +512,7 @@ async function refresh() {
     renderStatus(status);
     renderProfiles();
   } catch (e) { $("#chips").innerHTML = `<span class="chip bad">${esc(e.message)}</span>`; }
+  try { renderLive(await api("GET", "/api/monitor/mini")); } catch { /* the live window keeps its last view */ }
 }
 
 (async function init() {
@@ -287,6 +521,7 @@ async function refresh() {
   renderLibrary();
   await refresh();
   loadServices();
+  loadDownloads();
   setInterval(refresh, 3000);
   setInterval(loadServices, 15000);
   setInterval(async () => { state.models = await api("GET", "/api/models"); renderLibrary(); }, 30000);

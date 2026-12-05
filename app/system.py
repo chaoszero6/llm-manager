@@ -32,6 +32,25 @@ async def unit_exists(unit: str) -> bool:
     return bool(out.strip())
 
 
+async def unit_pids(unit: str) -> list[int]:
+    """Every process in the unit's cgroup (cgroup v2)."""
+    if not UNIT.match(unit):
+        return []
+    _, cg = await run("systemctl", "show", "-p", "ControlGroup", "--value", unit, timeout=15)
+    cg = cg.strip()
+    if not cg:
+        return []
+    pids = []
+    for root, _, files in os.walk("/sys/fs/cgroup" + cg):
+        if "cgroup.procs" in files:
+            try:
+                with open(os.path.join(root, "cgroup.procs")) as f:
+                    pids += [int(x) for x in f.read().split()]
+            except (OSError, ValueError):
+                continue
+    return pids
+
+
 async def systemctl(verb: str, unit: str) -> tuple[int, str]:
     if verb not in ("start", "stop", "restart") or not UNIT.match(unit):
         return 2, "refused"
@@ -62,6 +81,24 @@ async def gpu() -> dict | None:
             except ValueError:
                 continue
     return info
+
+
+async def gpu_sample() -> dict | None:
+    """One cheap nvidia-smi call for the monitor's history (no per-process listing)."""
+    rc, out = await run("nvidia-smi", "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,temperature.gpu",
+                        "--format=csv,noheader,nounits", timeout=10)
+    if rc != 0 or not out:
+        return None
+    f = [x.strip() for x in out.splitlines()[0].split(",")]
+
+    def num(v: str) -> float | None:
+        try:
+            return float(v)
+        except ValueError:
+            return None
+    return {"util": num(f[0]), "vram_gib": round(num(f[1]) / 1024, 2) if num(f[1]) is not None else None,
+            "vram_total_gib": round(num(f[2]) / 1024, 1) if num(f[2]) is not None else None,
+            "power_w": num(f[3]), "temp_c": num(f[4])}
 
 
 def _cmd(pid: int) -> str:

@@ -23,6 +23,9 @@ def all() -> list[dict]:
     return out
 
 
+CURRENT = "current"   # model name meaning "whichever model is loaded"
+
+
 def get(slug: str) -> dict | None:
     f = _path(slug)
     return json.loads(f.read_text()) if f.exists() else None
@@ -74,6 +77,8 @@ def validate(p: dict, existing_slug: str | None = None) -> dict:
     if fmt not in eng[p["engine"]]["formats"]:
         raise ValueError(f"{eng[p['engine']]['label']} cannot run a .{fmt} file")
     aliases = [a.strip() for a in (p.get("aliases") or []) if a.strip()]
+    if CURRENT in ({slug} | set(aliases)):
+        raise ValueError(f'"{CURRENT}" is reserved: agents use it for whichever model is loaded')
     for other in all():
         if other["slug"] == (existing_slug or slug):
             continue
