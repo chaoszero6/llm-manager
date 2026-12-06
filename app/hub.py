@@ -166,6 +166,29 @@ def resolve_url(repo_id: str, path: str) -> str:
     return f"{HF}/{repo_id}/resolve/main/{quote(path)}"
 
 
+async def direct_url(repo_id: str, path: str) -> tuple[str, dict]:
+    """Where the file's bytes really are, and the headers to send there. Hugging Face redirects weights to a signed
+    CDN link: that link is fetched without the token (the CDN rejects a second credential, and the token must not
+    leave huggingface.co). Signed links expire, so ask again for every (re)start of a download."""
+    from urllib.parse import urljoin, urlparse
+    url, hdrs = resolve_url(repo_id, path), headers()
+    home = urlparse(HF).hostname
+    async with httpx.AsyncClient(timeout=30, follow_redirects=False) as c:
+        for _ in range(8):
+            r = await c.head(url, headers=hdrs)
+            if r.status_code in (401, 403):
+                raise PermissionError("gated or private: accept the repo's terms on huggingface.co"
+                                      + ("" if token() else " and set a token (/etc/llm-manager/hf-token)"))
+            if r.is_redirect and r.headers.get("location"):
+                url = urljoin(url, r.headers["location"])
+                if urlparse(url).hostname != home:
+                    return url, {"User-Agent": "llm-manager"}
+                continue
+            r.raise_for_status()
+            return url, hdrs
+    raise RuntimeError(f"too many redirects for {repo_id}/{path}")
+
+
 def comfy_folders() -> list[str]:
     """The folders a download may go to: those ComfyUI already has, plus its standard ones (created when used)."""
     root = Path(SETTINGS["comfy_models_root"])

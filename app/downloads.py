@@ -1,26 +1,108 @@
-"""Download queue for Hugging Face files: one file at a time, resumable (.part + HTTP Range), SHA-256 checked while
-it downloads, survives a manager restart. A finished file appears in its ComfyUI folder only once it is complete and
-checked (on HDD storage a link is placed there then), so neither ComfyUI nor the library ever sees half a file."""
+"""Download queue for Hugging Face files, one file at a time, each fetched by aria2c over several connections.
+Pause keeps what was fetched (aria2c's .aria2 control file), resume carries on from there, and so does a manager
+restart. A file is SHA-256 checked once complete, and appears in its ComfyUI folder only then (on HDD storage a link
+is placed there), so neither ComfyUI nor the library ever sees half a file."""
 import asyncio
 import hashlib
 import json
 import logging
 import os
 import re
+import secrets
 import shutil
+import signal
+import subprocess
 import time
 from pathlib import Path
 
 import httpx
 
 from . import hub, library
-from .config import SETTINGS, VAR, write_json
+from .config import LOG_DIR, SETTINGS, VAR, write_json
 
 log = logging.getLogger("downloads")
 STATE = VAR / "downloads.json"
 ACTIVE = ("queued", "downloading", "verifying")
-CHUNK = 4 * 2**20
 SAFE_NAME = re.compile(r"^[\w][\w.+-]{0,120}$")
+ARIA_CONF, ARIA_PID = VAR / "aria2.conf", VAR / "aria2.pid"
+
+
+class Aria2:
+    """One aria2c, started on first use and controlled over JSON-RPC on localhost. Its secret lives in a root-only
+    config file, not on the command line, and it exits with the manager (--stop-with-process)."""
+
+    def __init__(self):
+        self.popen: subprocess.Popen | None = None
+        self.secret = ""
+        self.url = ""
+
+    async def call(self, method: str, *params):
+        async with httpx.AsyncClient(timeout=15) as c:
+            r = await c.post(self.url, json={"jsonrpc": "2.0", "id": "m", "method": method,
+                                             "params": [f"token:{self.secret}", *params]})
+        d = r.json()
+        if "error" in d:
+            raise RuntimeError(f"aria2c {method}: {d['error'].get('message')}")
+        return d["result"]
+
+    def _kill_leftover(self) -> None:
+        try:
+            pid = int(ARIA_PID.read_text())
+            with open(f"/proc/{pid}/cmdline", "rb") as f:
+                if b"aria2c" in f.read():
+                    os.kill(pid, signal.SIGTERM)
+        except (OSError, ValueError):
+            pass
+
+    async def ensure(self) -> None:
+        if self.popen and self.popen.poll() is None:
+            return
+        self._kill_leftover()
+        n = str(int(SETTINGS.get("download_connections", 16)))
+        port = int(SETTINGS.get("aria2_rpc_port", 6880))
+        self.secret, self.url = secrets.token_urlsafe(24), f"http://127.0.0.1:{port}/jsonrpc"
+        conf = {
+            "enable-rpc": "true", "rpc-listen-all": "false", "rpc-listen-port": port, "rpc-secret": self.secret,
+            "max-concurrent-downloads": 1, "continue": "true", "auto-file-renaming": "false",
+            "allow-overwrite": "false", "file-allocation": "none",          # the HDD is NTFS (fuse): no fallocate
+            "split": n, "max-connection-per-server": n, "min-split-size": "20M",
+            "max-tries": 5, "retry-wait": 10, "timeout": 60, "connect-timeout": 30, "auto-save-interval": 10,
+            "stop-with-process": os.getpid(), "user-agent": "llm-manager",
+            "console-log-level": "warn", "summary-interval": 0, "show-console-readout": "false",
+        }
+        ARIA_CONF.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(ARIA_CONF, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write("".join(f"{k}={v}\n" for k, v in conf.items()))
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / "aria2.log", "ab", buffering=0) as fh:
+            self.popen = subprocess.Popen(["aria2c", f"--conf-path={ARIA_CONF}"], stdout=fh, stderr=subprocess.STDOUT,
+                                          stdin=subprocess.DEVNULL, start_new_session=True)
+        ARIA_PID.write_text(str(self.popen.pid))
+        for _ in range(40):
+            await asyncio.sleep(0.25)
+            if self.popen.poll() is not None:
+                raise RuntimeError(f"aria2c exited at start (code {self.popen.returncode}); see {LOG_DIR / 'aria2.log'}")
+            try:
+                await self.call("aria2.getVersion")
+                return
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                continue
+        raise RuntimeError(f"aria2c does not answer on port {port}")
+
+    async def shutdown(self) -> None:
+        """Stop it so it writes its control files: what was fetched is kept for the next start."""
+        if not self.popen or self.popen.poll() is not None:
+            return
+        try:
+            await self.call("aria2.shutdown")
+        except (httpx.HTTPError, RuntimeError, ValueError):
+            self.popen.terminate()
+        for _ in range(40):
+            if self.popen.poll() is not None:
+                return
+            await asyncio.sleep(0.25)
+        self.popen.kill()
 
 
 def storage_roots() -> dict[str, str]:
@@ -38,7 +120,8 @@ class Downloads:
     def __init__(self):
         self.items: list[dict] = []
         self.wake = asyncio.Event()
-        self.cancel: set[str] = set()
+        self.stop_req: dict[str, str] = {}           # id -> "paused": the running download stops and keeps its bytes
+        self.aria = Aria2()
         self._n = 0
         self._saved = 0.0
         try:
@@ -48,6 +131,9 @@ class Downloads:
         for it in self.items:                        # a restart resumes what was running
             if it["status"] in ("downloading", "verifying"):
                 it["status"], it["speed"] = "queued", 0
+            elif it["status"] == "cancelled":        # the old name for paused
+                it["status"] = "paused"
+            it.pop("gid", None)
         self._n = max([int(it["id"][1:]) for it in self.items] or [0])
 
     def save(self, force: bool = True) -> None:
@@ -112,28 +198,36 @@ class Downloads:
         return new
 
     def action(self, did: str, verb: str) -> dict:
+        """pause (cancel is the old name for it): stop and keep what was fetched. resume: queue it again; it carries
+        on from where it stopped. remove: take it off the list; the partial bytes are deleted, a finished file never."""
         it = self.get(did)
         if not it:
             raise KeyError(did)
-        if verb == "cancel" and it["status"] in ACTIVE:
+        verb = "pause" if verb == "cancel" else verb
+        if verb == "pause" and it["status"] in ("queued", "downloading"):
             if it["status"] == "queued":
-                it["status"] = "cancelled"
+                it.update(status="paused", speed=0)
             else:
-                self.cancel.add(did)                 # the running download stops at its next chunk
-        elif verb == "resume" and it["status"] in ("cancelled", "failed"):
+                self.stop_req[did] = "paused"        # the worker stops aria2c's download within a second
+        elif verb == "resume" and it["status"] in ("paused", "failed"):
             it.update(status="queued", error="")
             self.wake.set()
         elif verb == "remove" and it["status"] not in ACTIVE:
-            if it["status"] != "done":               # the partial bytes go; a finished file is never deleted here
-                try:
-                    os.unlink(it["store"] + ".part")
-                except OSError:
-                    pass
+            if it["status"] != "done":
+                for suffix in (".part", ".part.aria2", ".part.bad"):
+                    try:
+                        os.unlink(it["store"] + suffix)
+                    except OSError:
+                        pass
             self.items.remove(it)
         else:
             raise ValueError(f"cannot {verb} a {it['status']} download")
         self.save()
         return it
+
+    async def shutdown(self) -> None:
+        self.save()
+        await self.aria.shutdown()
 
     # ---------- the worker ----------
     async def loop(self) -> None:
@@ -148,34 +242,29 @@ class Downloads:
             except Exception as e:                   # noqa: BLE001 - shown in the page, the queue goes on
                 log.exception("download %s failed", it["id"])
                 it.update(status="failed", error=str(e)[:300], speed=0)
-            self.cancel.discard(it["id"])
+            it.pop("gid", None)
+            self.stop_req.pop(it["id"], None)
             self.save()
 
     async def _run(self, it: dict) -> None:
         store, part = Path(it["store"]), Path(it["store"] + ".part")
+        ctl = Path(str(part) + ".aria2")
         store.parent.mkdir(parents=True, exist_ok=True)
         it.update(status="downloading", error="", speed=0)
-        st = {"h": hashlib.sha256()}                 # replaced if the download has to start over
-        have = part.stat().st_size if part.exists() else 0
-        if have > it["size"]:
-            part.unlink()
-            have = 0
-        if have:                                     # resuming: the hash must cover the bytes already there
-            it["status"] = "verifying"
-            await asyncio.to_thread(_hash_into, st["h"], part)
-            it["status"] = "downloading"
-        it["done"] = have
-        if have < it["size"]:
-            await self._fetch(it, part, st, have)
-            if it["status"] == "cancelled":
-                return
-        it["status"] = "verifying"
+        if part.exists() and part.stat().st_size > it["size"] and not ctl.exists():
+            part.unlink()                            # longer than the file: not ours to continue
+        if not (part.exists() and not ctl.exists() and part.stat().st_size == it["size"]):
+            if not await self._fetch(it, part):
+                return                               # paused
+        it.update(status="verifying", speed=0)
         size = part.stat().st_size
         if size != it["size"]:
             raise RuntimeError(f"size {size} differs from Hugging Face's {it['size']}")
-        if it["sha256"] and st["h"].hexdigest() != it["sha256"]:
-            os.replace(part, str(part) + ".bad")
-            raise RuntimeError("SHA-256 does not match Hugging Face's; the file was kept as .part.bad")
+        if it["sha256"]:
+            got = await asyncio.to_thread(_sha256, part)
+            if got != it["sha256"]:
+                os.replace(part, str(part) + ".bad")
+                raise RuntimeError("SHA-256 does not match Hugging Face's; the file was kept as .part.bad")
         os.replace(part, store)
         link = Path(it["link"])
         if os.path.realpath(link.parent) != os.path.realpath(store.parent):
@@ -185,41 +274,64 @@ class Downloads:
         library.scan(force=True)
         log.info("downloaded %s/%s -> %s", it["repo"], it["path"], it["link"])
 
-    async def _fetch(self, it: dict, part: Path, st: dict, have: int) -> None:
-        hdrs = hub.headers()
-        if have:
-            hdrs["Range"] = f"bytes={have}-"
-        timeout = httpx.Timeout(60, connect=30)
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as c:
-            async with c.stream("GET", hub.resolve_url(it["repo"], it["path"]), headers=hdrs) as r:
-                if r.status_code in (401, 403):
-                    raise PermissionError("gated or private: accept the repo's terms on huggingface.co"
-                                          + ("" if hub.token() else " and set a token (/etc/llm-manager/hf-token)"))
-                if r.status_code == 416:             # nothing left to fetch
-                    return
-                r.raise_for_status()
-                if have and r.status_code == 200:    # the server ignored Range: start again
-                    have, it["done"] = 0, 0
-                    st["h"] = hashlib.sha256()
-                mode = "ab" if have else "wb"
-                t0, n0 = time.time(), it["done"]
-                with open(part, mode) as f:
-                    async for chunk in r.aiter_bytes(CHUNK):
-                        if it["id"] in self.cancel:
-                            it.update(status="cancelled", speed=0)
-                            return
-                        await asyncio.to_thread(_write, f, st["h"], chunk)
-                        it["done"] += len(chunk)
-                        now = time.time()
-                        if now - t0 >= 1:
-                            it["speed"] = round((it["done"] - n0) / (now - t0))
-                            t0, n0 = now, it["done"]
-                            self.save(force=False)
+    async def _fetch(self, it: dict, part: Path) -> bool:
+        """Have aria2c fetch the file into .part (carrying on from its control file). True once complete, False if
+        paused. A failure that made progress, or a signed link that expired, is retried with a fresh link."""
+        tries, best = 0, it.get("done", 0)
+        while True:
+            await self.aria.ensure()
+            url, hdrs = await hub.direct_url(it["repo"], it["path"])
+            opts = {"dir": str(part.parent), "out": part.name,
+                    "header": [f"{k}: {v}" for k, v in hdrs.items() if k.lower() == "authorization"]}
+            gid = await self.aria.call("aria2.addUri", [url], opts)
+            it["gid"] = gid
+            st = await self._watch(it, gid)
+            try:
+                await self.aria.call("aria2.removeDownloadResult", gid)
+            except (httpx.HTTPError, RuntimeError, ValueError):
+                pass
+            if st["status"] == "complete":
+                return True
+            if st["status"] == "removed":
+                it.update(status=self.stop_req.pop(it["id"], "paused"), speed=0)
+                return False
+            msg = st.get("errorMessage") or f"aria2c error {st.get('errorCode')}"
+            tries = 0 if it["done"] > best else tries + 1
+            best = max(best, it["done"])
+            if tries >= 3:
+                raise RuntimeError(f"aria2c: {msg}")
+            log.info("download %s: %s; retrying with a fresh link", it["id"], msg)
+            await asyncio.sleep(5)
+
+    async def _watch(self, it: dict, gid: str) -> dict:
+        keys = ["status", "totalLength", "completedLength", "downloadSpeed", "errorCode", "errorMessage"]
+        while True:
+            await asyncio.sleep(1)
+            if it["id"] in self.stop_req:
+                try:
+                    await self.aria.call("aria2.remove", gid)     # stops it; aria2c writes its control file
+                except (httpx.HTTPError, RuntimeError, ValueError):
+                    pass
+            try:
+                st = await self.aria.call("aria2.tellStatus", gid, keys)
+            except (httpx.HTTPError, ValueError, RuntimeError) as e:
+                if self.aria.popen and self.aria.popen.poll() is not None:
+                    return {"status": "error", "errorMessage": "aria2c exited"}
+                if "not found" in str(e).lower():
+                    return {"status": "error", "errorMessage": str(e)}
+                continue
+            it["done"] = int(st.get("completedLength") or 0)
+            it["speed"] = int(st.get("downloadSpeed") or 0)
+            if st["status"] in ("complete", "error", "removed"):
+                it["speed"] = 0
+                return st
+            self.save(force=False)
 
 
-def _write(f, h, chunk: bytes) -> None:
-    f.write(chunk)
-    h.update(chunk)
+def _sha256(path: Path) -> str:
+    h = hashlib.sha256()
+    _hash_into(h, path)
+    return h.hexdigest()
 
 
 def _hash_into(h, path: Path) -> None:

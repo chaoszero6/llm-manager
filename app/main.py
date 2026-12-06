@@ -38,7 +38,7 @@ async def lifespan(app: FastAPI):
     task.cancel()
     sampler.cancel()
     downloader.cancel()
-    DL.save()
+    await DL.shutdown()              # aria2c writes its control files: paused and running downloads resume later
     for slug in list(SUP.procs):
         await SUP.stop(slug, reason="manager shutting down")
     await CLIENT.aclose()
@@ -393,8 +393,8 @@ async def downloads_add(request: Request):
 
 @app.post("/api/downloads/{did}/{verb}")
 async def downloads_action(did: str, verb: str):
-    if verb not in ("cancel", "resume", "remove"):
-        return err(400, "cancel, resume or remove")
+    if verb not in ("pause", "cancel", "resume", "remove"):
+        return err(400, "pause, resume or remove")
     try:
         return DL.action(did, verb)
     except KeyError:

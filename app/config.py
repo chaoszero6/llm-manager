@@ -60,6 +60,9 @@ DEFAULT_SETTINGS = {
     "comfy_models_root": "/opt/comfyui/models",
     "download_store_hdd": "/mnt/ChaosWares1/models",
     "download_min_free_gb": 10,
+    # downloads run in aria2c (several connections per file, pause/resume); its RPC listens on localhost only
+    "download_connections": 16,
+    "aria2_rpc_port": 6880,
     "vram_free_mib": 1500,
     "health_timeout_s": 900,
     "max_restarts": 3,

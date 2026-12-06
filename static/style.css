@@ -165,7 +165,7 @@ table.mini td.clip { max-width: 110px; overflow: hidden; text-overflow: ellipsis
 .progress i { display: block; height: 100%; background: var(--accent); transition: width .5s; }
 .badge.done { color: var(--ok); font-weight: 600; }
 .badge.verifying { color: var(--warn); font-weight: 600; }
-.badge.cancelled { color: var(--muted); font-weight: 600; }
+.badge.cancelled, .badge.paused { color: var(--muted); font-weight: 600; }
 dialog.wide-dlg { width: min(1000px, 94vw); }
 .hub-opts { display: flex; gap: 14px; align-items: end; flex-wrap: wrap; margin: 10px 0; }
 .repo-files { max-height: 55vh; overflow: auto; border: 1px solid var(--line); border-radius: 8px; }

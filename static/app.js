@@ -297,7 +297,8 @@ async function loadDownloads() {
   $("#downloads").innerHTML = d.items.slice().reverse().map((it) => {
     const pct = it.size ? Math.min(100, (100 * it.done) / it.size) : 0;
     const eta = it.speed > 0 ? Math.round((it.size - it.done) / it.speed) : null;
-    const acts = ACTIVE_DL.includes(it.status) ? '<button class="btn small" data-dl="cancel">Cancel</button>'
+    const acts = it.status === "verifying" ? ""
+      : ACTIVE_DL.includes(it.status) ? '<button class="btn small" data-dl="pause">Pause</button>'
       : it.status === "done" ? '<button class="btn small ghost" data-dl="remove" title="Take it off this list; the file stays">Clear</button>'
       : '<button class="btn small" data-dl="resume">Resume</button><button class="btn small ghost danger" data-dl="remove" title="Delete the partly downloaded file">Remove</button>';
     return `<div class="row" data-id="${esc(it.id)}" data-status="${esc(it.status)}"><div class="row-main">
