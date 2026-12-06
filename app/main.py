@@ -1,18 +1,22 @@
 """LLM manager: web page + management API (/api, LAN) + OpenAI/Anthropic-compatible agent API (/v1, API key)."""
 import asyncio
 import logging
+import os
+import shutil
+import tempfile
 import time
 from contextlib import asynccontextmanager
+from pathlib import Path
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
 import re
 
-from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import engines, hub, library, profiles, system
+from . import audio, engines, hub, library, profiles, system
 from .downloads import DL
 from .monitor import DONE, MON
 from .config import LOG_DIR, SETTINGS, SETTINGS_FILE, STATIC_DIR, api_key, write_json
@@ -426,6 +430,54 @@ async def v1_models(request: Request):
     return {"object": "list", "data": data}
 
 
+MAX_UPLOAD = 2 * 2**30
+
+
+@app.post("/v1/audio/transcriptions")
+async def v1_transcriptions(request: Request):
+    """OpenAI's speech-to-text API: multipart with `file` (any audio or video ffmpeg reads), and optionally
+    `language` and `response_format` (json, the default, or text). `model` is accepted and ignored: the
+    audio_transcriber profile answers. Long files are transcribed in chunks; this can take a while."""
+    if not _authorized(request):
+        return err(401, "invalid API key")
+    t = audio.transcriber()
+    if not t:
+        return err(503, "no audio_transcriber is set in settings")
+    if int(request.headers.get("content-length") or 0) > MAX_UPLOAD:
+        return err(413, f"file larger than {MAX_UPLOAD // 2**30} GiB")
+    try:
+        form = await request.form(max_files=1, max_fields=20)
+    except Exception as e:                           # noqa: BLE001 - starlette raises several kinds here
+        return err(400, f"expected multipart/form-data with a file field: {e}")
+    up = form.get("file")
+    if not hasattr(up, "read"):
+        return err(400, "the form needs a file field")
+    lang = str(form.get("language") or "").strip()[:40]
+    fmt = str(form.get("response_format") or "json")
+    name = re.sub(r"[^\w.+-]", "_", os.path.basename(up.filename or "upload"))[-80:] or "upload"
+    audio.TMP.mkdir(parents=True, exist_ok=True)
+    try:
+        with tempfile.TemporaryDirectory(dir=audio.TMP) as d:
+            src = Path(d) / name
+            with open(src, "wb") as f:
+                await asyncio.to_thread(shutil.copyfileobj, up.file, f, 16 * 2**20)
+            size = src.stat().st_size
+            res = await audio.transcribe_file(src, t, SUP, CLIENT, language=lang)
+    except audio.AudioError as e:
+        return err(400, str(e))
+    except Busy as e:
+        return err(503, f"audio transcriber busy: {e}; try again later")
+    except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
+        return err(502, f"transcription by {t['slug']} failed: {e}")
+    finally:
+        await form.close()
+    SUP.note(f"transcribed {name} ({size / 2**20:.1f} MiB, {res['duration']:.0f} s of audio, {res['chunks']} "
+             f"chunk(s)) with {t['slug']} in {res['seconds']:.0f} s")
+    if fmt == "text":
+        return PlainTextResponse(res["text"] + "\n")
+    return res
+
+
 PASS_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 
 
@@ -475,6 +527,20 @@ async def v1_proxy(path: str, request: Request):
             except (Busy, ValueError, RuntimeError, asyncio.TimeoutError) as e:
                 log.info("fallback %s failed: %s", fp["slug"], e)
                 proc = None
+    # audio for a model that cannot hear: transcribe it on the CPU first, before the model is loaded or used
+    t = audio.transcriber_for(path, body, p["slug"])
+    if t:
+        state, rec.state = rec.state, "transcribing"
+        try:
+            rec.audio = await audio.transcribe(body, t, SUP, CLIENT)
+        except Busy as e:
+            return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
+        except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
+            return fail(502, f"audio transcription by {t['slug']} failed: {e}")
+        rec.state = state
+        a = rec.audio
+        SUP.note(f"{a['clips']} audio clip(s) for {p['slug']} transcribed by {t['slug']} "
+                 f"({a['cached']} cached, {a['seconds']} s)")
     if proc is None:
         try:
             proc = await SUP.ensure(p["slug"])

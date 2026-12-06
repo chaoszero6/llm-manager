@@ -28,6 +28,33 @@ either.
 `model` in a `/v1` request is a profile slug, an alias, or `current` (the loaded model, else the last one used).
 `GET /v1/models` lists them with their status. Profiles are in `/etc/llm-manager/profiles/`.
 
+### Audio input
+
+Send audio to any model as an OpenAI `input_audio` part in `POST /v1/chat/completions`
+(`{"type": "input_audio", "input_audio": {"data": "<base64>", "format": "wav"}}`). If the model cannot hear (Qwen 4
+cannot), the manager first has `audio_transcriber` (Whisper large-v3-turbo through whisper.cpp, on the CPU, so it works
+during a render) write down what is said, and replaces the clip with `[Audio transcript]` and the text. The model then answers from the
+words only: tone, music and other sounds reach it only as far as the transcript describes them. Transcripts are
+cached, so a chat that sends earlier clips again does not pay twice. `audio_native_profiles` in settings lists
+profiles that get the audio as it is. `/v1/messages` (Anthropic format) does not carry audio.
+
+To turn a file into text (a voice note, a recording, the sound of a video), use OpenAI's speech-to-text API:
+
+```bash
+curl -s http://127.0.0.1:8600/v1/audio/transcriptions -H "Authorization: Bearer $(cat /etc/llm-manager/api-key)" \
+  -F file=@/path/to/recording.ogg            # optional: -F response_format=text  -F language=Spanish
+```
+
+- Any format ffmpeg reads: wav, mp3, flac, ogg/opus, m4a, webm, and videos (mp4, mkv, …), whose sound track is used.
+  `{"text": ..., "language": "es", "duration": s, "seconds": s, "model": ...}`; 400 for a file with no audio track;
+  `[no speech]` for silence.
+- Many languages; the language is detected. If it guesses wrong (it can take an unclear voice for English), pass
+  `-F language=hi` (a code or a name). A short clip takes about 7 s, six minutes about a minute: set a long timeout.
+- One file at a time, 8 CPU threads (`whisper.threads` in settings). Long recordings can still lose a sentence where
+  speech runs on with no pause.
+- `audio_transcriber` may instead name a CPU profile that takes audio (`lfm3-audio-q8_0-cpu`), but LFM3-Audio is
+  English only in practice and summarises if given more than about a minute, so it gets 60 s chunks.
+
 ## Handing the GPU over
 
 ### To an LLM (automatic)

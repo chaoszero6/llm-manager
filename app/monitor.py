@@ -42,6 +42,7 @@ class Record:
         self.usage: dict = {}
         self.timings: dict = {}
         self.finish_reason = ""
+        self.audio: dict | None = None             # audio clips transcribed for a model that cannot hear
         self._out: list[str] = []
         self._reason: list[str] = []
         self._tools: list[str] = []
@@ -226,7 +227,7 @@ class Record:
                 "output": out + (("\n\n[tool calls]\n" + tools) if tools else ""), "output_truncated": out_t or self._out_len > CAPTURE,
                 "reasoning": reason, "reasoning_truncated": reason_t or self._reason_len > CAPTURE,
                 "response": raw, "response_truncated": raw_t or len(self._raw) >= PARSE_LIMIT,
-                "usage": self.usage, "timings": self.timings}
+                "usage": self.usage, "timings": self.timings, "audio": self.audio}
 
 
 class Monitor:

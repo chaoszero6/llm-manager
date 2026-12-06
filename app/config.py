@@ -37,6 +37,24 @@ DEFAULT_SETTINGS = {
     # when a GPU model cannot take the card (a media job or render holds it), serve these profiles
     # instead: a CPU profile needs no GPU claim, so agents keep answering while ComfyUI renders
     "model_fallbacks": {"qwen4-ou-basalt-1m": "lfm3-vl-q8_0-cpu"},
+    # speech to text on the CPU, for /v1/audio/transcriptions and for audio in a chat request to a model that
+    # cannot hear: "whisper" (below), the slug of a CPU profile that takes audio, or "" (off). Profiles listed in
+    # audio_native_profiles get the audio as it is
+    "audio_transcriber": "lfm3-audio-q8_0-cpu",
+    "audio_native_profiles": [],
+    "whisper": {
+        "bin": "/opt/whisper.cpp-v1.9.6/build/bin/whisper-cli",
+        "model": "/opt/comfyui/models/llm/whisper-large-v3-turbo/ggml-large-v3-turbo-q8_0.bin",
+        "vad_model": "/opt/comfyui/models/llm/whisper-large-v3-turbo/ggml-silero-v6.2.0.bin",
+        "threads": 8,
+    },
+    # ComfyUI is only ever controlled with systemctl
+    "comfyui_units": ["comfyui.service", "comfyui-shared.service"],
+    "comfyui_url": "http://127.0.0.1:8188",
+    # ComfyUI counts as running once its API answers; it is marked failed if that takes longer than this
+    "comfyui_start_timeout_s": 300,
+    # a running ComfyUI with no job for this many minutes has its models unloaded to free VRAM (0 = never)
+    "comfyui_idle_free_min": 10,
     # a ComfyUI started through the manager is held for whoever asked until its first job, for at most this long:
     # an LLM load in that gap would otherwise stop it before the job is queued
     "comfyui_start_hold_s": 120,
