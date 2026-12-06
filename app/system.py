@@ -109,40 +109,149 @@ def _cmd(pid: int) -> str:
         return ""
 
 
-def film_render() -> bool:
-    """A film render holds an flock on its script; look it up in /proc/locks without taking it."""
-    wanted = set()
-    for path in SETTINGS["render_lock_files"]:
+def _key(st: os.stat_result) -> str:
+    """A file as /proc/locks names it: major:minor:inode."""
+    return f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
+
+
+def _held(paths: list[str]) -> dict[str, str]:
+    """The files among these that are held by an flock right now, as {lock key: path}. Read from /proc/locks
+    without taking the lock. (The pid there is whoever called flock, often an flock(1) that has exited, so it
+    does not say who holds it; see _opened_by for that.)"""
+    wanted = {}
+    for path in paths:
         try:
-            st = os.stat(path)
-            wanted.add(f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}")
+            wanted[_key(os.stat(path))] = path
         except OSError:
             continue
     if not wanted:
-        return False
+        return {}
+    held = {}
     try:
         with open("/proc/locks") as f:
             for line in f:
                 p = line.split()
                 if len(p) >= 6 and p[1] == "FLOCK" and p[5] in wanted:
-                    return True
+                    held[p[5]] = wanted[p[5]]
     except OSError:
         pass
-    return False
+    return held
+
+
+def _locked(paths: list[str]) -> bool:
+    return bool(_held(paths))
+
+
+def film_render() -> bool:
+    """A film render holds an flock on its script; look it up in /proc/locks without taking it."""
+    return _locked(SETTINGS["render_lock_files"])
+
+
+def media_hold() -> bool:
+    """A media pipeline (Kin's photo/video jobs) holds an flock while it owns the GPU. The card is
+    reserved — LLM loads wait — but ComfyUI may still start: starting it is the media itself."""
+    return _locked(SETTINGS.get("media_hold_files") or [])
+
+
+def _affiliate_pids() -> list[int]:
+    rx = re.compile(SETTINGS["render_process_regex"])
+    return [int(pid) for pid in os.listdir("/proc") if pid.isdigit() and rx.search(_cmd(int(pid)))]
 
 
 def affiliate_render() -> bool:
-    rx = re.compile(SETTINGS["render_process_regex"])
-    for pid in os.listdir("/proc"):
-        if pid.isdigit() and rx.search(_cmd(int(pid))):
-            return True
-    return False
+    return bool(_affiliate_pids())
 
 
 def render_busy() -> str | None:
     if film_render():
         return "a film render is using the GPU"
+    if media_hold():
+        return "a media job is using the GPU"
     if affiliate_render():
+        return "an affiliate video render is using the GPU"
+    return None
+
+
+# ---------- who is asking: a render may start ComfyUI for itself ----------
+def peer_pid(host: str | None, port: int | None) -> int | None:
+    """The local process at the other end of a TCP connection to this server (found through its socket's inode);
+    None for a remote client or when it cannot be found."""
+    if not host or not port or host not in ("127.0.0.1", "::1", "::ffff:127.0.0.1"):
+        return None
+    me = SETTINGS["port"]
+    inode = None
+    for table in ("/proc/net/tcp", "/proc/net/tcp6"):
+        try:
+            with open(table) as f:
+                next(f)
+                for line in f:
+                    p = line.split()
+                    if int(p[1].rsplit(":", 1)[1], 16) == port and int(p[2].rsplit(":", 1)[1], 16) == me:
+                        inode = p[9]
+                        break
+        except (OSError, ValueError, IndexError, StopIteration):
+            continue
+        if inode:
+            break
+    if not inode or inode == "0":
+        return None
+    target = f"socket:[{inode}]"
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            for fd in os.listdir(f"/proc/{pid}/fd"):
+                if os.readlink(f"/proc/{pid}/fd/{fd}") == target:
+                    return int(pid)
+        except OSError:
+            continue
+    return None
+
+
+def ancestry(pid: int | None) -> list[int]:
+    """pid and its parents, up to (not including) init."""
+    out = []
+    while pid and pid > 1 and pid not in out:
+        out.append(pid)
+        try:
+            with open(f"/proc/{pid}/stat") as f:
+                pid = int(f.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+    return out
+
+
+def _opened_by(pids: list[int], keys: set[str]) -> set[str]:
+    """Which of these lock keys one of the processes has open. The shell that took an flock keeps the file
+    open on a descriptor (and its children inherit it), so the holder of a lock is among those that have it open."""
+    found = set()
+    for pid in pids:
+        try:
+            fds = os.listdir(f"/proc/{pid}/fd")
+        except OSError:
+            continue
+        for fd in fds:
+            try:
+                k = _key(os.stat(f"/proc/{pid}/fd/{fd}"))
+            except OSError:
+                continue
+            if k in keys:
+                found.add(k)
+    return found
+
+
+def comfy_block(caller: int | None = None) -> str | None:
+    """What stops ComfyUI from starting: a render that is not the caller. Never Kin's media hold, which is what
+    makes room for ComfyUI in the first place, and never the caller's own render lock: a film or affiliate render
+    asking for ComfyUI is starting it for itself (caller is the pid at the other end of the request)."""
+    film = _held(SETTINGS["render_lock_files"])
+    aff = _affiliate_pids()
+    if not film and not aff:
+        return None
+    mine = ancestry(caller)
+    if set(film) - _opened_by(mine, set(film)):
+        return "a film render is using the GPU"
+    if aff and not set(aff) & set(mine):     # its subshells match too: one of them being ours is enough
         return "an affiliate video render is using the GPU"
     return None
 

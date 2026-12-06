@@ -286,22 +286,22 @@ async def comfyui_auto_free(body: dict):
 
 
 @app.post("/api/comfyui/{verb}")
-async def comfyui(verb: str, force: bool = False, wait: bool = False):
+async def comfyui(verb: str, request: Request, force: bool = False, wait: bool = False):
     """start returns at once (status "starting" until the API answers); with wait=true it returns once ComfyUI
-    answers, or 504 if it did not. stop returns once the service is checked to be gone."""
+    answers, or 504 if it did not. stop returns once the service is checked to be gone.
+    A render that holds its lock may start ComfyUI for itself: the caller is looked up from the connection."""
     unit = SETTINGS["comfyui_units"][0]
     if verb not in ("start", "stop"):
         return err(400, "start or stop")
     if verb == "start":
-        busy = system.render_busy()
-        if busy:
-            return err(409, f"GPU busy: {busy}")
-        running = [p.slug for p in SUP.running_gpu()]
-        if running and not force:
-            return err(409, f"GPU model running: {', '.join(running)}. Starting ComfyUI stops it.")
-        if running:
-            await SUP.yield_gpu(reason="ComfyUI started from the page")
-        ok = await SUP.unit_start(unit, "comfyui", wait=wait)
+        c = request.client
+        caller = await asyncio.to_thread(system.peer_pid, c.host if c else None, c.port if c else None)
+        try:
+            ok = await SUP.comfy_start(unit, force=force, wait=wait, caller=caller)
+        except Busy as e:
+            return err(409, f"GPU busy: {e}")
+        except ValueError as e:
+            return err(409, str(e))
     else:
         ok = await SUP.unit_stop(unit, reason="stop requested")
     st = await SUP.unit_status(unit, "comfyui")
@@ -460,12 +460,28 @@ async def v1_proxy(path: str, request: Request):
     if SUP.status(p["slug"]) != "running":
         rec.state = "loading"
     t0 = time.time()
-    try:
-        proc = await SUP.ensure(p["slug"])
-    except Busy as e:
-        return fail(503, f"GPU busy: {e}; try again later", {"Retry-After": "60"})
-    except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
-        return fail(500, f"could not start {p['slug']}: {e}")
+    # ComfyUI comes first: the GPU LLM yields to media and renders. When the card is taken and this
+    # model is not loaded, serve the request from the configured fallback (a CPU profile needs no GPU
+    # claim) instead of waiting the render out — the agent keeps answering.
+    proc = None
+    if SUP.status(p["slug"]) != "running" and (system.render_busy() or await SUP.comfy_busy()):
+        fb = SETTINGS.get("model_fallbacks", {}).get(p["slug"])
+        fp = profiles.get(fb) if fb else None
+        if fp:
+            try:
+                proc = await SUP.ensure(fp["slug"])
+                SUP.note(f"{p['slug']} could not take the GPU; served by fallback {fp['slug']}")
+                p, rec.profile = fp, fp["slug"]
+            except (Busy, ValueError, RuntimeError, asyncio.TimeoutError) as e:
+                log.info("fallback %s failed: %s", fp["slug"], e)
+                proc = None
+    if proc is None:
+        try:
+            proc = await SUP.ensure(p["slug"])
+        except Busy as e:
+            return fail(503, f"GPU busy: {e}; try again later", {"Retry-After": "60"})
+        except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
+            return fail(500, f"could not start {p['slug']}: {e}")
     rec.load_s = round(time.time() - t0, 2) if rec.state == "loading" else None
     rec.state = "generating"
     body["model"] = p["slug"]

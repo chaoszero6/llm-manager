@@ -26,16 +26,20 @@ DEFAULT_SETTINGS = {
         "/root/temp/movie-maker-job/render_batch.sh",
         "/home/director/temp/movie-maker/render_batch.sh",
     ],
+    # media pipelines (Kin's photo/video jobs) hold a flock on these while they own the GPU:
+    # LLM loads wait, but ComfyUI may still start — starting it is the media itself
+    "media_hold_files": [
+        "/home/director/temp/chat-app/server/data/gpu-hold.lock",
+    ],
     # affiliate renders: a process whose command line matches this regex
     "render_process_regex": r"render[^ ]*\.sh --env",
     "render_wait_s": 600,
-    # ComfyUI is only ever controlled with systemctl
-    "comfyui_units": ["comfyui.service", "comfyui-shared.service"],
-    "comfyui_url": "http://127.0.0.1:8188",
-    # ComfyUI counts as running once its API answers; it is marked failed if that takes longer than this
-    "comfyui_start_timeout_s": 300,
-    # a running ComfyUI with no job for this many minutes has its models unloaded to free VRAM (0 = never)
-    "comfyui_idle_free_min": 10,
+    # when a GPU model cannot take the card (a media job or render holds it), serve these profiles
+    # instead: a CPU profile needs no GPU claim, so agents keep answering while ComfyUI renders
+    "model_fallbacks": {"qwen4-ou-basalt-1m": "lfm3-vl-q8_0-cpu"},
+    # a ComfyUI started through the manager is held for whoever asked until its first job, for at most this long:
+    # an LLM load in that gap would otherwise stop it before the job is queued
+    "comfyui_start_hold_s": 120,
     # older LLM services shown in the page (start/stop/logs only); gpu=true ones are stopped before a GPU model starts
     "system_services": [
         {"unit": "fast27-uncensored.service", "gpu": True},

@@ -36,6 +36,8 @@ class Proc:
         self.restarts = 0
         self.last_used = time.time()
         self.active = 0                      # requests in flight through the proxy
+        self.waiters = 0                     # requests waiting for it to finish loading
+        self.stop_reason = ""
         self.ready = asyncio.Event()
         self.stopping = False
         self.phase = ""                      # what a start or stop is doing now, shown in the page
@@ -55,6 +57,7 @@ class Supervisor:
         self.events: list[dict] = []          # recent actions, shown in the page
         self.units: dict[str, dict] = {}      # systemd units started/stopped here: action, detail, error
         self.comfy: dict = {}                 # running ComfyUI: vram_mib, busy, last_active, freed_at (see comfy_poll)
+        self.comfy_started: float | None = None   # when ComfyUI was last started here, for whoever asked (see comfy_busy)
 
     # ---------- bookkeeping ----------
     def note(self, msg: str) -> None:
@@ -127,10 +130,17 @@ class Supervisor:
         if busy:
             raise Busy(busy)
         freed = False
-        for other in self.running_gpu():
-            if other.slug != slug:
-                await self.stop(other.slug, reason=f"GPU needed by {slug}")
-                freed = True
+        others = [o for o in self.running_gpu() if o.slug != slug]
+        # a model that is loading for someone, or answering someone, is not taken from them: this request waits
+        # (two agents on two GPU models otherwise stop each other's model over and over, and both get errors)
+        for other in others:
+            if other.active or other.waiters:
+                what = (f"answering {other.active} request(s)" if other.active
+                        else f"loading for {other.waiters} request(s)")
+                raise Busy(f"{other.slug} is {what}")
+        for other in others:
+            await self.stop(other.slug, reason=f"GPU needed by {slug}")
+            freed = True
         for unit in SETTINGS["comfyui_units"] + SETTINGS["gpu_conflict_units"]:
             if await system.unit_state(unit) in ACTIVE:
                 await self.unit_stop(unit, reason=f"GPU needed by {slug}")
@@ -146,11 +156,38 @@ class Supervisor:
 
     async def comfy_busy(self) -> str | None:
         """A reason if ComfyUI has a job running or queued: an LLM request then waits instead of killing it.
-        A ComfyUI that is not running, or does not answer, has nothing to lose."""
+        A ComfyUI just started here is held for whoever asked for it until its first job (at most
+        comfyui_start_hold_s): it has no job yet, and its API may not even answer, but someone is about to queue one.
+        Otherwise a ComfyUI that is not running, or does not answer, has nothing to lose."""
         if not await self._comfy_units():
+            self.comfy_started = None
             return None
-        q, _ = await _comfy_api()
-        return _queue_text(q)
+        q, last_job = await _comfy_api()
+        busy = _queue_text(q)
+        if busy:
+            return busy
+        t0, hold = self.comfy_started, SETTINGS.get("comfyui_start_hold_s", 120)
+        if t0 and time.time() - t0 < hold and not (last_job and last_job >= t0):
+            return f"ComfyUI was started {time.time() - t0:.0f} s ago for a job that has not run yet"
+        return None
+
+    async def comfy_start(self, unit: str, force: bool, wait: bool, caller: int | None = None) -> bool:
+        """Hand the GPU to ComfyUI. Under the GPU lock, so a model load cannot slip in between the check and the
+        start (both would then be on the card); a start in progress then holds the card for its first job."""
+        async with self.gpu_lock:
+            busy = await asyncio.to_thread(system.comfy_block, caller)
+            if busy:
+                raise Busy(busy)
+            running = [p.slug for p in self.running_gpu()]
+            if running and not force:
+                raise ValueError(f"GPU model running: {', '.join(running)}. Starting ComfyUI stops it.")
+            if running:
+                await self.yield_gpu(reason="GPU handed to ComfyUI")
+            self.comfy_started = time.time()
+            ok = await self.unit_start(unit, "comfyui", wait=False)
+        if ok and wait and self.units.get(unit, {}).get("task"):
+            ok = await asyncio.shield(self.units[unit]["task"])
+        return ok
 
     async def _comfy_units(self) -> list[str]:
         return [u for u in SETTINGS["comfyui_units"] if await system.unit_state(u) in ACTIVE]
@@ -334,6 +371,7 @@ class Supervisor:
         if proc.status == "stopped" and proc.popen.poll() is not None:
             return
         proc.status = "stopping"
+        proc.stop_reason = reason
         proc.done.clear()
         try:
             if proc.active:
@@ -518,7 +556,14 @@ class Supervisor:
                     raise
                 await asyncio.sleep(10)
         proc = self.procs[slug]
-        await asyncio.wait_for(proc.ready.wait(), timeout=SETTINGS["health_timeout_s"])
+        proc.waiters += 1
+        try:
+            await asyncio.wait_for(proc.ready.wait(), timeout=SETTINGS["health_timeout_s"])
+        finally:
+            proc.waiters -= 1
+        if proc.status in ("stopping", "stopped") and proc.stop_reason:
+            # stopped while loading, by someone with the right to the card (ComfyUI, a yield, the page): not a fault
+            raise Busy(f"{slug} was stopped while loading ({proc.stop_reason})")
         if proc.status != "running":
             raise RuntimeError(f"{slug} failed to start: {proc.error or proc.status}")
         return proc
