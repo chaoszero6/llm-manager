@@ -5,7 +5,7 @@ const secs = (n) => (typeof n === "number" ? (n < 10 ? n.toFixed(2) : n.toFixed(
 const tps = (n) => (typeof n === "number" ? n.toFixed(1) : "—");
 const int = (n) => (typeof n === "number" ? n.toLocaleString() : "—");
 const clock = (t) => new Date(t * 1000).toLocaleTimeString();
-const DONE = ["completed", "error", "disconnected"];
+const DONE = ["completed", "error", "disconnected", "aborted"];
 const active = (r) => !DONE.includes(r.state);
 
 let data = null, samples = [], lastSample = 0, selected = null, detail = null, pane = "input", listStamp = "";
@@ -157,14 +157,28 @@ async function showDetail() {
   detail = d; $("#sel").hidden = false; $("#noSel").hidden = true;
   text("#dTitle", `${d.id} · ${d.profile || d.model} · ${d.path}`);
   text("#dState", d.state); $("#dState").className = `badge ${d.state}`;
-  text("#dTime", `${new Date(d.started_at * 1000).toLocaleString()} · ${d.stream ? "streamed" : "JSON response"}${d.http_status ? ` · HTTP ${d.http_status}` : ""}`);
+  text("#dTime", `${new Date(d.started_at * 1000).toLocaleString()} · ${d.stream ? "streamed" : "JSON response"}${d.http_status ? ` · HTTP ${d.http_status}` : ""}${d.route ? ` · ${d.route}` : ""}`);
   text("#dWall", secs(d.wallclock_s)); text("#dLoad", secs(d.load_s)); text("#dFirst", secs(d.first_token_s));
   text("#dFinish", d.finish_reason || "—"); text("#dPrompt", int(d.prompt_tokens)); text("#dOut", int(d.output_tokens));
   text("#dPrefill", typeof d.prefill_tps === "number" ? `${tps(d.prefill_tps)} tok/s` : "—");
   text("#dDecode", typeof d.decode_tps === "number" ? `${tps(d.decode_tps)} tok/s${d.timings_source === "engine" ? "" : " *"}` : "—");
   $("#dError").hidden = !d.error; text("#dError", d.error || "");
+  const ab = $("#abortBtn");
+  ab.hidden = !active(d); ab.disabled = !!d.aborting; text("#abortBtn", d.aborting ? "Aborting…" : "Abort request…");
   showPane();
 }
+
+// Reject a request still in flight: the manager stops waiting or generating for it, and the caller gets a
+// request_aborted error (HTTP 499, not retried) with the reason given here.
+async function abortRequest(rid) {
+  const reason = prompt(`Abort ${rid}? Its caller gets a "request aborted" error.\n\nReason to send with it (optional):`, "");
+  if (reason === null) return;
+  const r = await fetch(`/api/monitor/requests/${rid}/abort`, { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }) });
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch {} alert(`Could not abort: ${m}`); }
+  await refresh();
+}
+$("#abortBtn").onclick = () => { if (selected) abortRequest(selected); };
 
 function showPane() {
   if (!detail) return;

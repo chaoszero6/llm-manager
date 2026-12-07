@@ -70,7 +70,7 @@
       <input id="search" placeholder="Search id, model, path" aria-label="Filter requests">
       <select id="filter" aria-label="Request status">
         <option value="all">All statuses</option><option value="active">Active</option>
-        <option value="completed">Completed</option><option value="error">Errors</option>
+        <option value="completed">Completed</option><option value="error">Errors</option><option value="aborted">Aborted</option>
       </select>
       <button id="clearBtn" class="btn ghost small">Clear finished</button>
     </div>
@@ -79,7 +79,8 @@
       <div class="detail">
         <div id="noSel" class="empty"><strong>Inspect a request</strong>Select a request to see its input, output and timings.</div>
         <div id="sel" hidden>
-          <div class="row-main"><code id="dTitle"></code><span class="spacer"></span><span id="dState" class="badge"></span></div>
+          <div class="row-main"><code id="dTitle"></code><span class="spacer"></span><span id="dState" class="badge"></span>
+            <button class="btn small danger" id="abortBtn" hidden title="Stop this request now and send the caller a request_aborted error">Abort request…</button></div>
           <div class="small" id="dTime"></div>
           <div class="facts">
             <div class="fact"><span>Wall-clock</span><b id="dWall">—</b></div>

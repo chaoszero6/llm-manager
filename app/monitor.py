@@ -14,7 +14,7 @@ CAPTURE = 128 * 1024       # characters kept per text field (input, output, reas
 PARSE_LIMIT = 8 * 2**20    # bytes of a non-streamed body kept for parsing
 SAMPLE_S = 2.0
 SAMPLES = 450              # 15 minutes of history
-DONE = ("completed", "error", "disconnected")
+DONE = ("completed", "error", "disconnected", "aborted")
 DATA_URL = re.compile(r'(data:[\w/+.-]+;base64,)[A-Za-z0-9+/=]{200,}')
 _ids = itertools.count(1)
 
@@ -29,6 +29,7 @@ class Record:
         self.path = "/v1/" + path
         self.model_name = model_name
         self.profile = ""
+        self.route = ""                            # how it was served, e.g. "cloud fallback: GPU busy"
         self.stream = bool(body.get("stream"))
         self.started_at = time.time()
         self.state = "queued"
@@ -43,6 +44,8 @@ class Record:
         self.timings: dict = {}
         self.finish_reason = ""
         self.audio: dict | None = None             # audio clips transcribed for a model that cannot hear
+        self.abort_event = asyncio.Event()         # set from the page: the request is rejected (see abort())
+        self.abort_reason = ""
         self._out: list[str] = []
         self._reason: list[str] = []
         self._tools: list[str] = []
@@ -173,6 +176,9 @@ class Record:
             self._parse_body()
         if error:
             self.error = error
+        if state == "aborted":
+            self.state = "aborted"
+            return
         if self.http_status and self.http_status >= 400 and not self.error:
             self.error = bytes(self._raw[:2000]).decode(errors="replace") or f"HTTP {self.http_status}"
         self.state = "error" if (self.error or state == "error") else state
@@ -208,7 +214,7 @@ class Record:
     def summary(self) -> dict:
         end = self.ended_at or time.time()
         first = (self.first_token_at - self.started_at) if self.first_token_at else None
-        return {"id": self.id, "path": self.path, "model": self.model_name, "profile": self.profile,
+        return {"id": self.id, "path": self.path, "model": self.model_name, "profile": self.profile, "route": self.route,
                 "stream": self.stream, "state": self.state, "http_status": self.http_status,
                 "started_at": self.started_at, "ended_at": self.ended_at,
                 "wallclock_s": round(end - self.started_at, 3), "load_s": self.load_s,
@@ -216,7 +222,8 @@ class Record:
                 "prompt_tokens": self.prompt_tokens(), "output_tokens": self.output_tokens(),
                 "decode_tps": self.decode_tps(), "prefill_tps": self.prefill_tps(),
                 "timings_source": "engine" if self.timings.get("predicted_per_second") else "measured",
-                "finish_reason": self.finish_reason, "error": self.error[:500]}
+                "finish_reason": self.finish_reason, "error": self.error[:500],
+                "aborting": self.abort_event.is_set() and self.state not in DONE}
 
     def detail(self) -> dict:
         out, out_t = _clip("".join(self._out))
@@ -248,6 +255,17 @@ class Monitor:
 
     def get(self, rid: str) -> Record | None:
         return next((r for r in self.records if r.id == rid), None)
+
+    def abort(self, rid: str, reason: str = "") -> Record | None:
+        """Reject a request that is still in flight. The proxy notices at once, stops waiting or generating, and
+        tells the caller its request was aborted (see main.ABORT_STATUS). None when the request is unknown."""
+        r = self.get(rid)
+        if r is None:
+            return None
+        if r.state not in DONE and not r.abort_event.is_set():
+            r.abort_reason = (reason or "").strip()[:300]
+            r.abort_event.set()
+        return r
 
     def clear(self) -> None:
         self.records = collections.deque((r for r in self.records if r.state not in DONE), maxlen=KEEP)

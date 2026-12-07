@@ -138,9 +138,22 @@ function renderLive(m) {
   $("#liveReqs").innerHTML = m.recent.slice(0, 5).map((r) => `<tr title="${esc(r.error || "")}">
       <td class="muted">${ago(r.started_at)}</td><td class="clip">${esc(r.profile || r.model)}</td>
       <td><span class="badge ${esc(r.state)}">${esc(r.state)}</span></td>
-      <td class="num">${fmt(r.decode_tps, 1)} t/s</td><td class="num">${fmt(r.wallclock_s, 1, " s")}</td></tr>`).join("")
+      <td class="num">${fmt(r.decode_tps, 1)} t/s</td><td class="num">${fmt(r.wallclock_s, 1, " s")}</td>
+      <td>${REQ_DONE.includes(r.state) ? "" : `<button class="btn small danger" data-abort="${esc(r.id)}" title="Abort: stop it now and send the caller a request_aborted error"${r.aborting ? " disabled" : ""}>${r.aborting ? "…" : "✕"}</button>`}</td></tr>`).join("")
     || '<tr><td class="muted">No requests yet.</td></tr>';
 }
+const REQ_DONE = ["completed", "error", "disconnected", "aborted"];
+$("#liveReqs").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("[data-abort]"); if (!b) return;
+  ev.stopPropagation();
+  const rid = b.dataset.abort;
+  const reason = prompt(`Abort ${rid}? Its caller gets a "request aborted" error.\n\nReason to send with it (optional):`, "");
+  if (reason === null) return;
+  b.disabled = true;
+  const r = await fetch(`/api/monitor/requests/${rid}/abort`, { method: "POST", cache: "no-store",
+    headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason }) });
+  if (!r.ok) { let m = r.statusText; try { m = (await r.json()).error || m; } catch {} alert(`Could not abort: ${m}`); }
+});
 
 // a floating window: drag it by its title bar, minimize it to the title bar; both are remembered
 (function floatingLive() {
@@ -545,6 +558,88 @@ form.onsubmit = async (ev) => {
 };
 
 // ---------------- loop ----------------
+// ---------------- cloud fallback ----------------
+const cloud = { cfg: null, editing: null };
+const HINTS = {
+  anthropic: "Claude API: /v1/messages is passed on as it is; /v1/chat/completions goes through Anthropic's OpenAI-compatibility endpoint. Sampling settings (temperature, top_p, top_k) are left out: current Claude models refuse them.",
+  openai: "Base URL is the part before /chat/completions, e.g. https://api.openai.com/v1. Serves /v1/chat/completions only: /v1/messages requests go to a Claude provider.",
+};
+async function loadCloud() { cloud.cfg = await api("GET", "/api/cloud"); renderCloud(); }
+function renderCloud() {
+  const c = cloud.cfg; if (!c) return;
+  $("#cloudBusy").value = c.on_gpu_busy; $("#cloudErr").checked = c.on_error;
+  $("#cloudList").innerHTML = c.providers.map((p, i) => `<div class="row" data-i="${i}">
+      <div class="row-main">
+        <div class="row-title" title="${esc(p.base_url)}">${esc(p.name)}<div class="row-sub">${esc("cloud:" + p.slug)}${Object.keys(p.headers || {}).length ? " · + " + esc(Object.keys(p.headers).join(", ")) : ""}</div></div>
+        <span class="badge cloud">${p.kind === "anthropic" ? "Claude API" : "OpenAI-compatible"}</span>
+        <span class="badge">${esc(p.model)}</span>
+        <span class="badge ${p.has_key ? "" : "failed"}">${p.has_key ? "key set" : "no key"}</span>
+        <span class="badge ${p.enabled ? "running" : "cancelled"}">${p.enabled ? "enabled" : "off"}</span>
+        <span class="muted" data-out></span>
+        <span class="spacer"></span>
+        <button class="btn small" data-cact="test" ${p.has_key ? "" : "disabled"}>Test</button>
+        ${i ? '<button class="btn small ghost" data-cact="up" title="Try this one earlier">↑</button>' : ""}
+        <button class="btn small ghost" data-cact="edit">Edit</button>
+        <button class="btn small ghost danger" data-cact="remove">Remove</button>
+      </div></div>`).join("")
+    || '<div class="row muted">No cloud provider. “Add provider” sets one up: a Claude API key, or any OpenAI-compatible API.</div>';
+}
+const strip = (p) => ({ slug: p.slug, name: p.name, kind: p.kind, base_url: p.base_url, model: p.model, enabled: p.enabled,
+                         headers: p.headers || {} });
+const headerText = (h) => Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
+async function saveCloud(providers, extra = {}) {
+  cloud.cfg = await api("PUT", "/api/cloud", { on_gpu_busy: $("#cloudBusy").value, on_error: $("#cloudErr").checked,
+                                               providers, ...extra });
+  renderCloud();
+}
+$("#cloudBusy").onchange = $("#cloudErr").onchange = () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message));
+$("#cloudList").addEventListener("click", async (ev) => {
+  const b = ev.target.closest("[data-cact]"); if (!b) return;
+  const row = b.closest("[data-i]"), i = +row.dataset.i, ps = cloud.cfg.providers.map(strip), p = ps[i];
+  try {
+    if (b.dataset.cact === "edit") return openCloud(cloud.cfg.providers[i]);
+    if (b.dataset.cact === "up") { [ps[i - 1], ps[i]] = [ps[i], ps[i - 1]]; return await saveCloud(ps); }
+    if (b.dataset.cact === "remove") { if (confirm(`Remove ${p.name} and its stored key?`)) { ps.splice(i, 1); await saveCloud(ps); } return; }
+    if (b.dataset.cact === "test") {
+      const out = $("[data-out]", row); out.textContent = "testing…"; b.disabled = true;
+      const r = await api("POST", "/api/cloud/test", { slug: p.slug });
+      out.textContent = r.ok ? `OK · ${r.ms} ms · “${r.text}”` : `failed${r.status ? " (HTTP " + r.status + ")" : ""}: ${r.error}`;
+      out.className = r.ok ? "muted" : "error"; b.disabled = false;
+    }
+  } catch (e) { alert(e.message); }
+});
+const cf = $("#cloudForm");
+function cloudKind() {
+  const k = cf.kind.value, d = cloud.cfg.defaults;
+  cf.base_url.placeholder = d.base_url[k]; cf.model.placeholder = d.model[k] || "the provider's model name";
+  $("#cloudHint").textContent = HINTS[k];
+}
+function openCloud(p) {
+  cloud.editing = p ? p.slug : null;
+  $("#cloudTitle").textContent = p ? `Edit ${p.name}` : "Add a cloud provider";
+  cf.slug.value = p ? p.slug : ""; cf.slug.readOnly = !!p; cf.name.value = p ? p.name : ""; cf.kind.value = p ? p.kind : "anthropic";
+  cf.model.value = p ? p.model : ""; cf.base_url.value = p ? p.base_url : ""; cf.enabled.checked = p ? p.enabled : true;
+  cf.headers.value = p ? headerText(p.headers) : "";
+  cf.api_key.value = ""; cf.api_key.placeholder = p && p.has_key ? "stored: leave empty to keep it" : "paste the key";
+  $("#cloudError").textContent = ""; cloudKind(); $("#cloudDlg").showModal();
+}
+cf.kind.onchange = cloudKind;
+$("#cloudAdd").onclick = () => openCloud(null);
+$("#cloudCancel").onclick = () => $("#cloudDlg").close();
+cf.addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const k = cf.kind.value, d = cloud.cfg.defaults;
+  const np = { slug: cf.slug.value.trim(), name: cf.name.value.trim() || cf.slug.value.trim(), kind: k,
+               base_url: cf.base_url.value.trim() || d.base_url[k], model: cf.model.value.trim() || d.model[k],
+               enabled: cf.enabled.checked, headers: cf.headers.value };
+  if (cf.api_key.value.trim()) np.api_key = cf.api_key.value.trim();
+  const ps = cloud.cfg.providers.map(strip);
+  const i = ps.findIndex((x) => x.slug === cloud.editing);
+  if (i >= 0) ps[i] = np; else ps.push(np);
+  try { await saveCloud(ps); cf.api_key.value = ""; $("#cloudDlg").close(); }
+  catch (e) { $("#cloudError").textContent = e.message; }
+});
+
 async function refresh() {
   try {
     const [status, prof] = await Promise.all([api("GET", "/api/status"), api("GET", "/api/profiles")]);
@@ -559,6 +654,7 @@ async function refresh() {
   [state.engines, state.models] = await Promise.all([api("GET", "/api/engines"), api("GET", "/api/models")]);
   $("#roots").textContent = "/opt/comfyui/models/llm";
   renderLibrary();
+  loadCloud().catch(() => {});
   await refresh();
   loadServices();
   loadDownloads();

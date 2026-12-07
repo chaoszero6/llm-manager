@@ -1,5 +1,6 @@
 """LLM manager: web page + management API (/api, LAN) + OpenAI/Anthropic-compatible agent API (/v1, API key)."""
 import asyncio
+import json
 import logging
 import os
 import shutil
@@ -16,7 +17,7 @@ import re
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import audio, engines, hub, library, profiles, system
+from . import audio, cloud, engines, hub, library, profiles, system
 from .downloads import DL
 from .monitor import DONE, MON
 from .config import LOG_DIR, SETTINGS, SETTINGS_FILE, STATIC_DIR, api_key, write_json
@@ -237,6 +238,73 @@ async def monitor_request(rid: str):
     return r.detail() if r else err(404, "request no longer retained")
 
 
+# ---------------- cloud fallback ----------------
+@app.get("/api/cloud")
+async def cloud_get():
+    return cloud.public()
+
+
+@app.put("/api/cloud")
+async def cloud_put(request: Request):
+    """{on_gpu_busy, on_error, providers: [{slug, name, kind, base_url, model, enabled, api_key?, clear_key?}]}.
+    A provider sent without api_key keeps the stored one. Keys are never sent back."""
+    try:
+        d = cloud.update(await request.json())
+    except (ValueError, TypeError, AttributeError) as e:
+        return err(400, str(e))
+    SUP.note("cloud fallback settings changed")
+    return cloud.public(d)
+
+
+@app.post("/api/cloud/test")
+async def cloud_test(request: Request):
+    """{"slug": provider}: a tiny real request ("Reply with OK") to check the URL, key and model."""
+    slug = str((await request.json()).get("slug") or "")
+    p = next((x for x in cloud.load()["providers"] if x["slug"] == slug), None)
+    if not p:
+        return err(404, f"no provider {slug}")
+    if not p.get("api_key"):
+        return err(400, f"{slug} has no API key")
+    path, body = cloud.test_body(p)
+    url, headers, body = cloud.prepare(p, path, body, {})
+    t0 = time.time()
+    try:
+        r = await CLIENT.post(url, json=body, headers=headers, timeout=httpx.Timeout(120, connect=10))
+    except httpx.HTTPError as e:
+        return {"ok": False, "error": f"no answer: {type(e).__name__} {e}"[:400]}
+    ms = round((time.time() - t0) * 1000)
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if r.status_code >= 400:
+        return {"ok": False, "status": r.status_code, "ms": ms, "error": r.text[:400]}
+    if p["kind"] == "anthropic":
+        text = "".join(b.get("text", "") for b in data.get("content", []) if isinstance(b, dict))
+    else:
+        text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+    return {"ok": True, "status": r.status_code, "ms": ms, "text": str(text)[:200], "model": data.get("model")}
+
+
+@app.post("/api/monitor/requests/{rid}/abort")
+async def monitor_abort(rid: str, request: Request):
+    """Reject a request that is still in flight: it stops waiting (for the GPU, a model load or a transcription)
+    or generating, and its caller gets ABORT_STATUS with a request_aborted error that the SDKs don't retry."""
+    try:
+        body = await request.json()
+    except ValueError:
+        body = {}
+    reason = str((body or {}).get("reason") or "") if isinstance(body, dict) else ""
+    r = MON.get(rid)
+    if r is None:
+        return err(404, "request no longer retained")
+    if r.state in DONE:
+        return err(409, f"request {rid} already ended ({r.state})")
+    MON.abort(rid, reason)
+    SUP.note(f"request {rid} ({r.profile or r.model_name}) aborted from the page" + (f": {reason}" if reason else ""))
+    return {"ok": True, "id": rid}
+
+
 @app.post("/api/monitor/clear")
 async def monitor_clear():
     MON.clear()
@@ -427,6 +495,13 @@ async def v1_models(request: Request):
         for name in [p["slug"]] + p.get("aliases", []):
             data.append({"id": name, "object": "model", "owned_by": "llm-manager", "profile": p["slug"],
                          "status": SUP.status(p["slug"])})
+    cps = [p for p in cloud.load()["providers"] if p.get("enabled") and p.get("api_key")]
+    if cps:
+        data.append({"id": "cloud", "object": "model", "owned_by": "llm-manager", "profile": cloud.PREFIX + cps[0]["slug"],
+                     "status": "cloud"})
+    for p in cps:
+        data.append({"id": cloud.PREFIX + p["slug"], "object": "model", "owned_by": "llm-manager",
+                     "profile": cloud.PREFIX + p["slug"], "status": "cloud", "upstream_model": p["model"]})
     return {"object": "list", "data": data}
 
 
@@ -481,6 +556,140 @@ async def v1_transcriptions(request: Request):
 PASS_HEADERS = ("content-type", "accept", "anthropic-version", "anthropic-beta")
 
 
+# ---------------- aborting a request from the page ----------------
+# The caller gets HTTP 499 with `x-should-retry: false` (the OpenAI and Anthropic SDKs then don't retry) and
+# `x-llm-manager-aborted: 1`, and an error of type `request_aborted` in both the OpenAI and the Anthropic shape.
+# A stream that has already started ends with an error event instead.
+ABORT_STATUS = 499
+ABORT_HEADERS = {"x-should-retry": "false", "x-llm-manager-aborted": "1"}
+
+
+class Aborted(Exception):
+    pass
+
+
+def _abort_message(rec) -> str:
+    return "request aborted on the llm-manager page" + (f": {rec.abort_reason}" if rec.abort_reason else "")
+
+
+def _abort_error(rec) -> dict:
+    return {"type": "error", "error": {"type": "request_aborted", "code": "request_aborted",
+                                       "message": _abort_message(rec)}}
+
+
+def _abort_event(rec, path: str) -> bytes:
+    data = json.dumps(_abort_error(rec), ensure_ascii=False)
+    if path.rstrip("/").endswith("messages"):          # Anthropic streams name their events
+        return f"event: error\ndata: {data}\n\n".encode()
+    return f"data: {data}\n\n".encode()
+
+
+async def _or_abort(rec, aw, cancel: bool = True):
+    """Await `aw` unless the request is aborted first; then raise Aborted. With cancel=False the work (a model
+    load, a transcription) carries on in the background, since stopping it halfway helps nobody."""
+    task = asyncio.ensure_future(aw)
+    stop = asyncio.ensure_future(rec.abort_event.wait())
+    try:
+        done, _ = await asyncio.wait({task, stop}, return_when=asyncio.FIRST_COMPLETED)
+    except asyncio.CancelledError:
+        task.cancel()
+        raise
+    finally:
+        stop.cancel()
+    if task in done:
+        return task.result()
+    if cancel:
+        task.cancel()
+    else:
+        task.add_done_callback(lambda t: t.cancelled() or t.exception())   # collect it quietly
+    raise Aborted
+
+
+def _relay(rec, upstream, path: str, label: str, on_chunk=None, on_end=None) -> StreamingResponse:
+    """Stream the upstream answer to the caller, feeding the monitor; an abort from the page ends it."""
+    is_sse = rec.stream or "text/event-stream" in upstream.headers.get("content-type", "")
+
+    async def relay():
+        outcome = "disconnected"
+        chunks = upstream.aiter_raw().__aiter__()
+        stop = asyncio.ensure_future(rec.abort_event.wait())
+        nxt = None
+        try:
+            while True:
+                nxt = asyncio.ensure_future(chunks.__anext__())
+                done, _ = await asyncio.wait({nxt, stop}, return_when=asyncio.FIRST_COMPLETED)
+                if nxt not in done:              # aborted mid-answer: end the stream with an error event
+                    nxt.cancel()
+                    outcome = "aborted"
+                    if is_sse:
+                        yield _abort_event(rec, path)
+                    break
+                try:
+                    chunk = nxt.result()
+                except StopAsyncIteration:
+                    outcome = "completed"
+                    break
+                if on_chunk:
+                    on_chunk()
+                MON.feed(rec, chunk)
+                yield chunk
+        except httpx.HTTPError as e:
+            outcome = "error"
+            rec.error = f"{label} stream broke: {e}"
+            raise
+        finally:
+            stop.cancel()
+            if nxt is not None and not nxt.done():
+                nxt.cancel()
+            await upstream.aclose()
+            if on_end:
+                on_end()
+            rec.finish(outcome, _abort_message(rec) if outcome == "aborted" else "")
+
+    return StreamingResponse(relay(), status_code=upstream.status_code,
+                             media_type=upstream.headers.get("content-type", "application/json"))
+
+
+async def _serve_cloud(request: Request, path: str, body: dict, rec, cands: list[dict], why: str, fail, aborted):
+    """Send the request to the cloud providers in order; the first that answers (not 429/5xx) is relayed."""
+    if rec.audio is None:                      # a cloud API takes no input_audio: transcribe it first
+        t = audio.transcriber_for(path, body, cloud.PREFIX + cands[0]["slug"])
+        if t:
+            rec.state = "transcribing"
+            try:
+                rec.audio = await _or_abort(rec, audio.transcribe(body, t, SUP, CLIENT), cancel=False)
+            except Aborted:
+                return aborted()
+            except Busy as e:
+                return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
+            except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
+                return fail(502, f"audio transcription by {t['slug']} failed: {e}")
+    errors = []
+    for i, p in enumerate(cands):
+        url, headers, b = cloud.prepare(p, path, body, request.headers)
+        rec.profile, rec.state = cloud.PREFIX + p["slug"], "generating"
+        rec.route = f"cloud ({p['model']}): {why}"
+        SUP.note(f"request {rec.id}: {why}; served by cloud {p['name']} ({p['model']})")
+        try:
+            req = CLIENT.build_request("POST", url, json=b, headers=headers)
+            upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
+        except Aborted:
+            return aborted()
+        except httpx.HTTPError as e:
+            errors.append(f"{p['slug']}: no answer ({type(e).__name__})")
+            continue
+        if (upstream.status_code == 429 or upstream.status_code >= 500) and i < len(cands) - 1:
+            errors.append(f"{p['slug']}: HTTP {upstream.status_code}")
+            await upstream.aclose()
+            continue
+        rec.http_status = upstream.status_code
+        rec.upstream_at = time.time()
+        if upstream.status_code >= 400:
+            log.info("cloud %s answered %s for %s", p["slug"], upstream.status_code, rec.id)
+        return _relay(rec, upstream, path, f"cloud {p['slug']}")
+    return fail(502, "the cloud fallback failed: " + "; ".join(errors))
+
+
 @app.post("/v1/{path:path}")
 async def v1_proxy(path: str, request: Request):
     if not _authorized(request):
@@ -498,6 +707,25 @@ async def v1_proxy(path: str, request: Request):
         rec.http_status = status
         rec.finish("error", msg)
         return JSONResponse({"error": msg}, status_code=status, headers=headers)
+
+    def aborted() -> JSONResponse:
+        rec.http_status = ABORT_STATUS
+        rec.finish("aborted", _abort_message(rec))
+        log.info("request %s aborted from the page", rec.id)
+        return JSONResponse(_abort_error(rec), status_code=ABORT_STATUS, headers=ABORT_HEADERS)
+
+    async def to_cloud(why: str, cands: list[dict]):
+        return await _serve_cloud(request, path, body, rec, cands, why, fail, aborted)
+
+    if cloud.is_cloud_name(name):              # the caller asked for the cloud itself
+        cands = cloud.usable(path, name)
+        if not cands:
+            return fail(404, f"no usable cloud provider for '{name}' on /v1/{path}: set one up on the :8600 page")
+        return await to_cloud("asked for by name", cands)
+    pol = cloud.policy()
+
+    def cloud_on_error() -> list[dict]:
+        return cloud.usable(path) if pol["on_error"] else []
 
     if name in ("", profiles.CURRENT):
         slug = SUP.current_slug()
@@ -517,22 +745,31 @@ async def v1_proxy(path: str, request: Request):
     # claim) instead of waiting the render out — the agent keeps answering.
     proc = None
     if SUP.status(p["slug"]) != "running" and (system.render_busy() or await SUP.comfy_busy()):
+        busy_cands = cloud.usable(path) if pol["on_gpu_busy"] != "off" else []
+        if busy_cands and pol["on_gpu_busy"] == "first":
+            return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
         fb = SETTINGS.get("model_fallbacks", {}).get(p["slug"])
         fp = profiles.get(fb) if fb else None
         if fp:
             try:
-                proc = await SUP.ensure(fp["slug"])
+                proc = await _or_abort(rec, SUP.ensure(fp["slug"]), cancel=False)
                 SUP.note(f"{p['slug']} could not take the GPU; served by fallback {fp['slug']}")
                 p, rec.profile = fp, fp["slug"]
+            except Aborted:
+                return aborted()
             except (Busy, ValueError, RuntimeError, asyncio.TimeoutError) as e:
                 log.info("fallback %s failed: %s", fp["slug"], e)
                 proc = None
+        if proc is None and busy_cands:        # "last": no CPU fallback could serve it
+            return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
     # audio for a model that cannot hear: transcribe it on the CPU first, before the model is loaded or used
     t = audio.transcriber_for(path, body, p["slug"])
     if t:
         state, rec.state = rec.state, "transcribing"
         try:
-            rec.audio = await audio.transcribe(body, t, SUP, CLIENT)
+            rec.audio = await _or_abort(rec, audio.transcribe(body, t, SUP, CLIENT), cancel=False)
+        except Aborted:
+            return aborted()
         except Busy as e:
             return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
         except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
@@ -543,10 +780,16 @@ async def v1_proxy(path: str, request: Request):
                  f"({a['cached']} cached, {a['seconds']} s)")
     if proc is None:
         try:
-            proc = await SUP.ensure(p["slug"])
+            proc = await _or_abort(rec, SUP.ensure(p["slug"]), cancel=False)
+        except Aborted:
+            return aborted()
         except Busy as e:
+            if c := cloud_on_error():
+                return await to_cloud(f"{p['slug']}: GPU busy ({e})", c)
             return fail(503, f"GPU busy: {e}; try again later", {"Retry-After": "60"})
         except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
+            if c := cloud_on_error():
+                return await to_cloud(f"{p['slug']} could not start ({e})", c)
             return fail(500, f"could not start {p['slug']}: {e}")
     rec.load_s = round(time.time() - t0, 2) if rec.state == "loading" else None
     rec.state = "generating"
@@ -557,33 +800,32 @@ async def v1_proxy(path: str, request: Request):
     proc.last_used = time.time()
     try:
         req = CLIENT.build_request("POST", url, json=body, headers=headers)
-        upstream = await CLIENT.send(req, stream=True)
+        # a JSON (non-streamed) answer arrives whole at the end: until then, an abort closes the connection,
+        # which makes the engine stop generating
+        upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
+    except Aborted:
+        proc.active -= 1
+        return aborted()
     except httpx.HTTPError as e:
         proc.active -= 1
+        if c := cloud_on_error():
+            return await to_cloud(f"{p['slug']} did not answer ({type(e).__name__})", c)
         return fail(502, f"{p['slug']} did not answer: {e}")
+    if upstream.status_code >= 500 and (c := cloud_on_error()):
+        await upstream.aclose()
+        proc.active -= 1
+        return await to_cloud(f"{p['slug']} answered HTTP {upstream.status_code}", c)
     rec.http_status = upstream.status_code
     rec.upstream_at = time.time()
 
-    async def relay():
-        outcome = "disconnected"
-        try:
-            async for chunk in upstream.aiter_raw():
-                proc.last_used = time.time()
-                MON.feed(rec, chunk)
-                yield chunk
-            outcome = "completed"
-        except httpx.HTTPError as e:
-            outcome = "error"
-            rec.error = f"{p['slug']} stream broke: {e}"
-            raise
-        finally:
-            await upstream.aclose()
-            proc.active -= 1
-            proc.last_used = time.time()
-            rec.finish(outcome)
+    def chunk():
+        proc.last_used = time.time()
 
-    return StreamingResponse(relay(), status_code=upstream.status_code,
-                             media_type=upstream.headers.get("content-type", "application/json"))
+    def end():
+        proc.active -= 1
+        proc.last_used = time.time()
+
+    return _relay(rec, upstream, path, p["slug"], chunk, end)
 
 
 def run() -> None:

@@ -69,6 +69,8 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
    - **Fallback:** if the model has an entry in `model_fallbacks` (in `/etc/llm-manager/settings.json`), the
      request goes straight to that CPU model instead of waiting. Today `qwen4-ou-basalt-1m` falls back to
      `lfm3-vl-q8_0-cpu`. The reply then comes from the smaller model.
+   - **Cloud fallback:** if one is set up (see "Cloud fallback" below), the request may go to a cloud LLM
+     instead, before or after the CPU fallback.
 2. **If the GPU is free, it is cleared.** An idle ComfyUI (`comfyui.service`, `comfyui-shared.service`), any other
    GPU model and the old GPU LLM services are stopped. The manager waits for VRAM to drop, then loads the model.
    A load can take minutes.
@@ -76,6 +78,62 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
 **So:** set long client timeouts (15 min or more), and treat 503 as "try again later", not as an error. A 503 also
 comes back if the model was stopped while loading because the card was handed to ComfyUI.
 A model that is already loaded answers at once, even during a render.
+
+## Cloud fallback
+
+A cloud LLM can answer when the local model can't. Set it up on the :8600 page, in **Cloud fallback**
+(`GET`/`PUT /api/cloud`). It is stored in `/etc/llm-manager/cloud.json` (root only, mode 0600, it holds the API
+keys). The page and the API never return a key.
+
+- **Providers** are tried in the order on the page:
+  - **Claude API** (`kind: anthropic`, an Anthropic key). It serves `/v1/messages` as it is, and
+    `/v1/chat/completions` through Anthropic's OpenAI-compatibility endpoint.
+  - **OpenAI-compatible** (`kind: openai`: OpenAI, OpenRouter, DeepSeek, opencode, …). It serves
+    `/v1/chat/completions` only. Its base URL is the part before `/chat/completions`.
+  - **Extra headers** go to the provider with every request. opencode go refuses requests that lack
+    `x-opencode-session: <name>`.
+
+  A provider that fails before it answers (no connection, 429 or 5xx) passes the request to the next one.
+- **When it is used:**
+  - *GPU taken and the model not loaded* (`on_gpu_busy`):
+    - `off`: never; the CPU fallback is used, or the request waits;
+    - `first`: the cloud at once, before the CPU fallback;
+    - `last`: the CPU fallback first; the cloud only when there is none, instead of waiting.
+  - *Local failure* (`on_error`): the model can't start, the wait for the GPU runs out (instead of the 503), or
+    the engine fails before answering (no connection or a 5xx).
+  - *By name*: `model: "cloud"` (the first usable provider) or `"cloud:<name>"`. `GET /v1/models` lists them
+    with `status: "cloud"`.
+- **What changes in the request:**
+  - `model` becomes the provider's model;
+  - llama.cpp-only fields (`cache_prompt`, `top_k`, `min_p`, `chat_template_kwargs`, …) are dropped;
+  - your manager key is never sent on, and the provider's own key is used;
+  - audio is transcribed first, as for a model that can't hear.
+  - **For Claude**, also:
+    - `temperature`, `top_p` and `top_k` are dropped (current Claude models refuse them);
+    - `thinking` is dropped unless it is `{"type": "adaptive"}`;
+    - on the OpenAI-format path, `n` other than 1 and any `response_format` other than a strict `json_schema` are
+      dropped.
+- **Watch for it:** the cloud's answer may differ in style and cost money, and the prompt leaves this machine.
+  `/monitor` shows the request with profile `cloud:<name>` and a route line ("cloud (model): why"). The
+  activity log on the page says "served by cloud …".
+- **Errors:** a cloud error (bad key, no credit, 400) reaches the caller with the provider's status and body.
+  The page's **Test** button sends a tiny real request ("Reply with OK") to check the URL, key and model.
+
+## Aborting a request
+
+`/monitor` (the request's **Abort request…** button) and the page's Live window (✕) stop a request that is still
+waiting, loading or generating: `POST /api/monitor/requests/<id>/abort {"reason": "..."}` (404 when unknown, 409
+when it has already ended).
+- The wait or the engine's generation stops at once. The connection to the engine or the cloud is closed. A model
+  load or a transcription that has begun runs on, because stopping it halfway helps nobody.
+- What the caller gets:
+  - **before any answer**: HTTP **499** with `x-should-retry: false` (the OpenAI and Anthropic SDKs then don't
+    retry), `x-llm-manager-aborted: 1`, and `{"type": "error", "error": {"type": "request_aborted", "code":
+    "request_aborted", "message": "request aborted on the llm-manager page: <reason>"}}`;
+  - **mid-stream**: a final SSE error event with that same body. Anthropic streams get `event: error`.
+- **If you write a client:** treat `request_aborted` as final. Don't retry it on your own; a person stopped it on
+  purpose. Report the reason. movie-maker raises `LLMAborted` and stops the project as `cancelled`.
+- The request shows as `aborted` in `/monitor`.
 
 ### To ComfyUI (you must ask)
 
@@ -135,7 +193,8 @@ Ask the owner before adding a file to these settings. They are read when the man
 - `comfyui_status`: per unit, with `status` = `running` (its API answers), `starting`, `failed` or `stopped`.
 - `comfyui_vram`: VRAM in use, `busy`, and `idle_s`.
 - `running`: loaded models, with `active_requests`.
-- `events`: the last 30 actions, such as "GPU needed by …", "served by fallback …" or "ComfyUI VRAM freed".
+- `events`: the last 30 actions, such as "GPU needed by …", "served by fallback …", "served by cloud …", "aborted
+  from the page" or "ComfyUI VRAM freed".
 
 `GET /api/comfyui/status` gives the ComfyUI part only. The page on :8600 shows the same, and `/monitor` shows
 requests live.

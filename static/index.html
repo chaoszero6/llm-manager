@@ -36,6 +36,25 @@
 
   <section>
     <div class="section-head">
+      <h2>Cloud fallback</h2>
+      <span class="muted">A cloud LLM answers when the local model can't. Agents can also ask for it as <code>model: "cloud"</code> or <code>"cloud:&lt;name&gt;"</code>.</span>
+      <span class="spacer"></span>
+      <button id="cloudAdd" class="btn ghost small">Add provider</button>
+    </div>
+    <div class="cloud-policy">
+      <label>When the GPU is taken and the model isn't loaded
+        <select id="cloudBusy">
+          <option value="off">Don't use the cloud (CPU fallback, or wait)</option>
+          <option value="first">Use the cloud at once (before the CPU fallback)</option>
+          <option value="last">CPU fallback first; the cloud if there is none (instead of waiting)</option>
+        </select></label>
+      <label class="check"><input type="checkbox" id="cloudErr"> Also when the local model fails: it can't start, the wait for the GPU runs out, or its engine errors</label>
+    </div>
+    <div id="cloudList" class="list"></div>
+  </section>
+
+  <section>
+    <div class="section-head">
       <h2>Library</h2>
       <span class="muted">Built from the files in <code id="roots"></code>.</span>
       <button id="rescanBtn" class="btn ghost small">Rescan</button>
@@ -109,6 +128,30 @@
     <div class="dlg-actions">
       <button type="button" class="btn ghost" id="cancelEdit">Cancel</button>
       <button type="submit" class="btn primary" id="saveEdit">Save</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="cloudDlg">
+  <form id="cloudForm" method="dialog">
+    <h3 id="cloudTitle">Cloud provider</h3>
+    <div class="grid">
+      <label>Name (id)<input name="slug" pattern="[a-z0-9][a-z0-9._-]*" required placeholder="claude"></label>
+      <label>Display name<input name="name" placeholder="Claude"></label>
+      <label>API<select name="kind">
+        <option value="anthropic">Claude API (Anthropic key)</option>
+        <option value="openai">OpenAI-compatible (OpenAI, OpenRouter, opencode, …)</option></select></label>
+      <label>Model<input name="model" required placeholder="claude-opus-5-5"></label>
+      <label class="wide">Base URL<input name="base_url" placeholder="https://api.anthropic.com"></label>
+      <label class="wide">API key<input name="api_key" type="password" autocomplete="off" placeholder="paste the key"></label>
+      <label class="wide"><span>Extra headers, one <code>Name: value</code> a line (opencode go needs <code>x-opencode-session: &lt;name&gt;</code>)</span><textarea name="headers" rows="2" placeholder="x-opencode-session: llm-manager"></textarea></label>
+      <label class="check wide"><input type="checkbox" name="enabled" checked> Enabled</label>
+    </div>
+    <p class="muted small" id="cloudHint"></p>
+    <p id="cloudError" class="error"></p>
+    <div class="dlg-actions">
+      <button type="button" class="btn ghost" id="cloudCancel">Cancel</button>
+      <button type="submit" class="btn primary">Save</button>
     </div>
   </form>
 </dialog>
