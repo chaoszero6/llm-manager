@@ -99,6 +99,7 @@ def validate(p: dict, existing_slug: str | None = None) -> dict:
         "model": p.get("model") or "",
         "weights": p["weights"], "mmproj": p["mmproj"], "draft": p["draft"],
         "gpu": bool(p.get("gpu", True)),
+        "coexist": bool(p.get("coexist", False)),
         "port": int(port or _free_port(existing_slug)),
         "aliases": aliases,
         "idle_minutes": int(p.get("idle_minutes") if p.get("idle_minutes") not in (None, "") else (30 if p.get("gpu", True) else 0)),

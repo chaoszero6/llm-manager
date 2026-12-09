@@ -113,6 +113,7 @@
       <label class="wide">Weights<select name="weights" required></select></label>
       <label>Engine<select name="engine" required></select></label>
       <label>Runs on<select name="gpu"><option value="1">GPU (one at a time)</option><option value="0">CPU only</option></select></label>
+      <label class="check"><input type="checkbox" name="coexist"> Share the card with ComfyUI (starts in parallel; both stay online)</label>
       <label class="wide gguf-only">mmproj (vision)<select name="mmproj"></select></label>
       <label class="wide gguf-only">MTP / draft model<select name="draft"></select></label>
       <label>Auto-stop after idle (min, 0 = never)<input name="idle_minutes" type="number" min="0"></label>

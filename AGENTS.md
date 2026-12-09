@@ -4,6 +4,8 @@ llm-manager (`llm-manager.service`, `http://127.0.0.1:8600`, LAN `http://192.168
 machine. It runs local LLMs on demand and is the only thing that should start or stop ComfyUI
 (`comfyui.service`, `http://127.0.0.1:8188`) or the GPU LLM services. **An LLM and ComfyUI do not fit on the card
 together.** They take turns, and the manager decides whose turn it is.
+The exception: a profile with `"coexist": true` holds a VRAM reserve for ComfyUI and runs beside it —
+`qwen4-ou-basalt-500k` (see "Coexist profiles" below).
 
 If you use a local LLM, ComfyUI, or both, read "Handing the GPU over" below before writing any code that touches
 either.
@@ -64,7 +66,8 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
 1. **If the GPU is busy, the request waits.** Busy means ComfyUI has a job running or queued (or was started
    through the manager less than 2 minutes ago and has not run its first job yet), a film or affiliate render is
    running, a media job holds its lock (see "Lock files" below), or another GPU model is loading for, or answering,
-   another request. A model is never taken from a request that is using it. The manager checks again every 10 s
+   another request. A model is never taken from a request that is using it. A **coexist** profile does not wait
+   for ComfyUI: it loads and answers beside a ComfyUI job (a render still blocks it). The manager checks again every 10 s
    for up to 600 s (`render_wait_s`), then answers **503 with `Retry-After: 60`**.
    - **Fallback:** if the model has an entry in `model_fallbacks` (in `/etc/llm-manager/settings.json`), the
      request goes straight to that CPU model instead of waiting. Today `qwen4-ou-basalt-1m` falls back to
@@ -73,7 +76,8 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
      instead, before or after the CPU fallback.
 2. **If the GPU is free, it is cleared.** An idle ComfyUI (`comfyui.service`, `comfyui-shared.service`), any other
    GPU model and the old GPU LLM services are stopped. The manager waits for VRAM to drop, then loads the model.
-   A load can take minutes.
+   A load can take minutes. A coexist profile is the exception: ComfyUI stays, and the model loads in the VRAM it
+   reserved for it.
 
 **So:** set long client timeouts (15 min or more), and treat 503 as "try again later", not as an error. A 503 also
 comes back if the model was stopped while loading because the card was handed to ComfyUI.
@@ -155,6 +159,8 @@ curl -s -X POST 'http://127.0.0.1:8600/api/comfyui/start?force=true&wait=true'
   open, and lets it through. **504:** ComfyUI did not come up
   in time (`comfyui_start_timeout_s`); see `journalctl -u comfyui`.
 - Without `force=true` it returns 409 if an LLM is loaded, instead of stopping it.
+- **A coexist model stays:** if the loaded model has `"coexist": true`, the start leaves it on the card — it holds
+  a VRAM reserve for ComfyUI — and answers 200: both stay online. Only the other models are stopped.
 - To free the card without starting ComfyUI, use `POST /api/gpu/yield` (returns `{"stopped": [...]}`).
 
 **Keep the GPU between jobs.** After a start through the manager, ComfyUI is held until its first job (at most
@@ -166,6 +172,22 @@ two jobs of a multi-step pipeline, an LLM request can stop ComfyUI and take the 
 Do nothing. The LLM is not reloaded when ComfyUI finishes. The next `/v1` request loads it, stopping the idle
 ComfyUI. ComfyUI unloads its own models after `comfyui_idle_free_min` idle minutes (5 today) without stopping. To
 do that now: `POST /api/comfyui/free` (409 while it has a job).
+
+### Coexist profiles (`"coexist": true`)
+
+A coexist profile shares the card with ComfyUI instead of taking turns with it. `qwen4-ou-basalt-500k` is the
+first: Qwen4-35B-A3B OpenUncensored (Basalt NVFP4), 512000-token context, `--vram-reserve-mib 16384` — 16 GiB of
+the 32 GiB card for the LLM (basalt moves the experts that do not fit to its RAM tier), the rest for ComfyUI — and
+`"idle_minutes": 0`, so it never idle-stops. The page's profile editor has the checkbox (**Share the card with
+ComfyUI**), and a loaded one shows a "shares card" badge.
+
+- A `/v1` request loads it without waiting for a ComfyUI job, and answers during one.
+- `/api/comfyui/start` leaves it running: the handoff answers 200 and both stay online.
+- A full-card model still takes the card over: a request for another GPU model stops it (after its in-flight
+  requests; `Busy` while it answers) and stops ComfyUI too. It comes back on its next request; ComfyUI then waits
+  for the next start, as always. An idle full-card model auto-stops after its `idle_minutes` (30).
+- `/api/gpu/yield` and film renders still take the whole card.
+- One LLM at a time: a second GPU model (coexist or not) evicts the first.
 
 ## The mkyt engine (fast27)
 

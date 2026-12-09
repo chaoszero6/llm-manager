@@ -126,7 +126,9 @@ class Supervisor:
             await asyncio.sleep(1.5)
 
     async def claim_gpu(self, slug: str) -> None:
-        busy = system.render_busy() or await self.comfy_busy()
+        coexist = bool((profiles.get(slug) or {}).get("coexist"))
+        # a coexist profile shares the card with ComfyUI: a ComfyUI job is not its turn to wait for
+        busy = system.render_busy() or (None if coexist else await self.comfy_busy())
         if busy:
             raise Busy(busy)
         freed = False
@@ -141,15 +143,24 @@ class Supervisor:
         for other in others:
             await self.stop(other.slug, reason=f"GPU needed by {slug}")
             freed = True
-        for unit in SETTINGS["comfyui_units"] + SETTINGS["gpu_conflict_units"]:
+        # a coexist profile keeps ComfyUI on the card (it holds a VRAM reserve for it); every other model takes
+        # the whole card and clears ComfyUI too
+        units = SETTINGS["gpu_conflict_units"] if coexist else SETTINGS["comfyui_units"] + SETTINGS["gpu_conflict_units"]
+        for unit in units:
             if await system.unit_state(unit) in ACTIVE:
                 await self.unit_stop(unit, reason=f"GPU needed by {slug}")
                 freed = True
-        if freed:
+        if freed and not coexist:
             await self._wait_vram()
-        # a GPU job started outside the manager (a benchmark, an eval, a hand-run server) is not stopped: wait it out
+        # a GPU job started outside the manager (a benchmark, an eval, a hand-run server) is not stopped: wait it out.
+        # A coexist profile shares the card: ComfyUI's own processes are expected beside it.
         g = await system.gpu()
-        foreign = [p for p in (g or {}).get("procs", []) if p["mib"] >= SETTINGS.get("foreign_gpu_mib", 2048)]
+        beside = set()
+        if coexist:
+            for unit in SETTINGS["comfyui_units"]:
+                beside |= set(await system.unit_pids(unit))
+        foreign = [p for p in (g or {}).get("procs", [])
+                   if p["mib"] >= SETTINGS.get("foreign_gpu_mib", 2048) and p["pid"] not in beside]
         if foreign:
             top = max(foreign, key=lambda p: p["mib"])
             raise Busy(f"GPU memory held outside the manager: {top['mib']} MiB by pid {top['pid']} ({top['cmd'][:80]})")
@@ -173,16 +184,17 @@ class Supervisor:
 
     async def comfy_start(self, unit: str, force: bool, wait: bool, caller: int | None = None) -> bool:
         """Hand the GPU to ComfyUI. Under the GPU lock, so a model load cannot slip in between the check and the
-        start (both would then be on the card); a start in progress then holds the card for its first job."""
+        start (both would then be on the card); a start in progress then holds the card for its first job.
+        A coexist model holds a VRAM reserve for ComfyUI and stays on the card: only the other models leave."""
         async with self.gpu_lock:
             busy = await asyncio.to_thread(system.comfy_block, caller)
             if busy:
                 raise Busy(busy)
-            running = [p.slug for p in self.running_gpu()]
-            if running and not force:
-                raise ValueError(f"GPU model running: {', '.join(running)}. Starting ComfyUI stops it.")
-            if running:
-                await self.yield_gpu(reason="GPU handed to ComfyUI")
+            leaving = [p for p in self.running_gpu() if not (profiles.get(p.slug) or {}).get("coexist")]
+            if leaving and not force:
+                raise ValueError(f"GPU model running: {', '.join(p.slug for p in leaving)}. Starting ComfyUI stops it.")
+            for p in leaving:
+                await self.stop(p.slug, reason="GPU handed to ComfyUI")
             self.comfy_started = time.time()
             ok = await self.unit_start(unit, "comfyui", wait=False)
         if ok and wait and self.units.get(unit, {}).get("task"):

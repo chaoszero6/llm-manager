@@ -68,6 +68,8 @@ FIELDS = {
         {"key": "spec", "label": "MTP drafter (built into the file)", "type": "bool", "default": True},
         {"key": "vision", "label": "Vision (built into the file)", "type": "bool", "default": True},
         {"key": "parallel", "label": "Parallel requests (--parallel, blank = default)", "type": "text", "default": ""},
+        {"key": "vram_reserve_mib", "label": "VRAM reserve in MiB (left free for other programs, e.g. ComfyUI; blank = 700)",
+         "type": "text", "default": ""},
         {"key": "reasoning_effort", "label": "Reasoning effort", "type": "select", "default": "default",
          "choices": ["default", "none", "low", "medium", "high", "xhigh", "max"]},
     ],
@@ -178,6 +180,8 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
             a += ["--vision", "dynamic"]   # a bare --vision is refused: the flag needs a mode
         if str(o("parallel")).strip():
             a += ["--parallel", str(o("parallel")).strip()]
+        if str(o("vram_reserve_mib")).strip():
+            a += ["--vram-reserve-mib", str(o("vram_reserve_mib")).strip()]
         if o("reasoning_effort") != "default":
             a += ["--reasoning-effort", o("reasoning_effort")]
         return a + extra, eng.get("cwd"), env

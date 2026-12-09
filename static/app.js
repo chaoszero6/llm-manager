@@ -345,7 +345,7 @@ function renderProfiles() {
     const busy = p.status === "starting" || p.status === "running" || p.status === "stopping";
     const phase = rt && rt.phase && (p.status === "starting" || p.status === "stopping") ? ` · ${esc(rt.phase)}` : "";
     const visionOn = !!(p.mmproj || (p.options && p.options.vision && p.options.vision !== "off"));
-    const extras = [visionOn ? "vision" : "", p.draft ? "MTP/draft" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
+    const extras = [visionOn ? "vision" : "", p.draft ? "MTP/draft" : "", p.coexist ? "shares card" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
     const info = rt && busy ? ` · up ${ago(rt.started_at)}${rt.restarts ? ` · ${rt.restarts} restarts` : ""}${rt.active_requests ? ` · ${rt.active_requests} active` : ""}` : "";
     return `<div class="row" data-slug="${esc(p.slug)}">
       <div class="row-main">
@@ -510,6 +510,7 @@ function openEditor(p, weightsPath, modelId) {
   form.slug.disabled = !!p;
   form.aliases.value = p ? p.aliases.join(", ") : "";
   form.gpu.value = !p || p.gpu ? "1" : "0";
+  form.coexist.checked = !!(p && p.coexist);
   form.idle_minutes.value = p ? p.idle_minutes : 30;
   form.port.value = p ? p.port : "";
   form.extra_args.value = p ? p.extra_args : "";
@@ -530,6 +531,7 @@ function collect() {
     weights: form.weights.value, mmproj: fmtOf(form.weights.value) === "gguf" ? form.mmproj.value || null : null,
     draft: fmtOf(form.weights.value) === "gguf" ? form.draft.value || null : null,
     gpu: form.gpu.value === "1", aliases: form.aliases.value.split(",").map((s) => s.trim()).filter(Boolean),
+    coexist: form.coexist.checked,
     idle_minutes: form.idle_minutes.value === "" ? null : Number(form.idle_minutes.value),
     port: form.port.value ? Number(form.port.value) : null, options, extra_args: form.extra_args.value, env: form.env.value,
   };

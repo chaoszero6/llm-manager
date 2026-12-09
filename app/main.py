@@ -752,7 +752,9 @@ async def v1_proxy(path: str, request: Request):
     local_gpu = pol["on_gpu_busy"] == "local"       # stay on the GPU; the cloud only when it can't have it
     if local_gpu:
         rec.state = "queued"                        # the monitor's "waiting on the GPU" colour
-    busy_now = SUP.status(p["slug"]) != "running" and (system.render_busy() or await SUP.comfy_busy())
+    # a coexist profile shares the card with ComfyUI: a ComfyUI job is not its turn to wait for
+    busy_now = SUP.status(p["slug"]) != "running" and (system.render_busy()
+                                                        or (None if p.get("coexist") else await SUP.comfy_busy()))
     if pol["on_gpu_busy"] == "first" and busy_now:
         if busy_cands := cloud.usable(path):
             return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
