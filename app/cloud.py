@@ -9,9 +9,12 @@ A provider is either
   /v1/chat/completions through Anthropic's OpenAI-compatibility endpoint.
 
 When it is used (policy):
-- on_gpu_busy: "off" | "first" | "last". The GPU is taken (a render, ComfyUI, a media job) and the model is not
-  loaded. "first": go to the cloud at once, before the CPU fallback in model_fallbacks. "last": the CPU fallback
-  first; the cloud only when there is none (instead of waiting up to render_wait_s).
+- on_gpu_busy: "off" | "first" | "local" | "last". The GPU is taken (a render, ComfyUI, a media job) and the model
+  is not loaded. "first": go to the cloud at once, before the CPU fallback in model_fallbacks. "local": the local
+  GPU model keeps its turn: stay on the GPU (wait it out, load it) while the local model can have it; go to the cloud
+  only when it can't (the wait ran out, GPU memory held outside the manager, another GPU model is busy), and never to
+  a CPU fallback. "last": the CPU fallback first; the cloud only when there is none (instead of waiting up to
+  render_wait_s).
 - on_error: the local model could not start, the wait for the GPU ran out (the 503), or its engine failed before
   answering (no connection, or a 5xx).
 - A request can also name the cloud itself: model "cloud" (the first usable provider) or "cloud:<slug>".
@@ -26,7 +29,7 @@ from .config import ETC
 
 CLOUD_FILE = ETC / "cloud.json"
 KINDS = ("openai", "anthropic")
-BUSY_MODES = ("off", "first", "last")
+BUSY_MODES = ("off", "first", "local", "last")
 DEFAULT_BASE = {"anthropic": "https://api.anthropic.com", "openai": "https://api.openai.com/v1"}
 DEFAULT_MODEL = {"anthropic": "claude-opus-5-5", "openai": ""}
 PREFIX = "cloud:"

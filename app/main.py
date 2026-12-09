@@ -727,6 +727,11 @@ async def v1_proxy(path: str, request: Request):
     def cloud_on_error() -> list[dict]:
         return cloud.usable(path) if pol["on_error"] else []
 
+    def local_cloud() -> list[dict]:
+        """on_gpu_busy "local": the cloud stands in when the local GPU model can't have the GPU at all (no CPU
+        fallback), whether that shows before the load (GPU held elsewhere) or as Busy/timeout during it."""
+        return cloud.usable(path) if pol["on_gpu_busy"] == "local" else []
+
     if name in ("", profiles.CURRENT):
         slug = SUP.current_slug()
         p = profiles.get(slug) if slug else None
@@ -744,10 +749,14 @@ async def v1_proxy(path: str, request: Request):
     # model is not loaded, serve the request from the configured fallback (a CPU profile needs no GPU
     # claim) instead of waiting the render out — the agent keeps answering.
     proc = None
-    if SUP.status(p["slug"]) != "running" and (system.render_busy() or await SUP.comfy_busy()):
-        busy_cands = cloud.usable(path) if pol["on_gpu_busy"] != "off" else []
-        if busy_cands and pol["on_gpu_busy"] == "first":
+    local_gpu = pol["on_gpu_busy"] == "local"       # stay on the GPU; the cloud only when it can't have it
+    if local_gpu:
+        rec.state = "queued"                        # the monitor's "waiting on the GPU" colour
+    busy_now = SUP.status(p["slug"]) != "running" and (system.render_busy() or await SUP.comfy_busy())
+    if pol["on_gpu_busy"] == "first" and busy_now:
+        if busy_cands := cloud.usable(path):
             return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
+    if busy_now and not local_gpu:                 # "off" and "last": a CPU fallback first, not a cloud
         fb = SETTINGS.get("model_fallbacks", {}).get(p["slug"])
         fp = profiles.get(fb) if fb else None
         if fp:
@@ -760,8 +769,9 @@ async def v1_proxy(path: str, request: Request):
             except (Busy, ValueError, RuntimeError, asyncio.TimeoutError) as e:
                 log.info("fallback %s failed: %s", fp["slug"], e)
                 proc = None
-        if proc is None and busy_cands:        # "last": no CPU fallback could serve it
-            return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
+        if proc is None and pol["on_gpu_busy"] == "last":
+            if busy_cands := cloud.usable(path):     # no CPU fallback could serve it
+                return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
     # audio for a model that cannot hear: transcribe it on the CPU first, before the model is loaded or used
     t = audio.transcriber_for(path, body, p["slug"])
     if t:
@@ -779,16 +789,18 @@ async def v1_proxy(path: str, request: Request):
         SUP.note(f"{a['clips']} audio clip(s) for {p['slug']} transcribed by {t['slug']} "
                  f"({a['cached']} cached, {a['seconds']} s)")
     if proc is None:
+        if local_gpu:
+            rec.state = "loading"                   # say what it is doing while ensure waits out the GPU
         try:
             proc = await _or_abort(rec, SUP.ensure(p["slug"]), cancel=False)
         except Aborted:
             return aborted()
         except Busy as e:
-            if c := cloud_on_error():
+            if c := (local_cloud() or cloud_on_error()):
                 return await to_cloud(f"{p['slug']}: GPU busy ({e})", c)
             return fail(503, f"GPU busy: {e}; try again later", {"Retry-After": "60"})
         except (ValueError, RuntimeError, asyncio.TimeoutError) as e:
-            if c := cloud_on_error():
+            if c := (local_cloud() or cloud_on_error()):
                 return await to_cloud(f"{p['slug']} could not start ({e})", c)
             return fail(500, f"could not start {p['slug']}: {e}")
     rec.load_s = round(time.time() - t0, 2) if rec.state == "loading" else None

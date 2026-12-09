@@ -98,6 +98,10 @@ keys). The page and the API never return a key.
   - *GPU taken and the model not loaded* (`on_gpu_busy`):
     - `off`: never; the CPU fallback is used, or the request waits;
     - `first`: the cloud at once, before the CPU fallback;
+    - `local`: the local GPU model keeps its turn — the request waits a render or ComfyUI job out and loads the
+      local model as usual. The cloud answers only when the local model cannot have the card at all: GPU memory
+      held outside the manager, another GPU model busy for someone else, or the `render_wait_s` wait runs out.
+      **No CPU fallback is used in this mode**, whatever `model_fallbacks` says;
     - `last`: the CPU fallback first; the cloud only when there is none, instead of waiting.
   - *Local failure* (`on_error`): the model can't start, the wait for the GPU runs out (instead of the 503), or
     the engine fails before answering (no connection or a 5xx).
