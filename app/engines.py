@@ -74,6 +74,20 @@ FIELDS = {
     "strata": COMMON + [
         {"key": "template", "label": "Strata config template", "type": "select", "default": "", "choices": []},
     ],
+    # the mkyt engine (qwen3-27b-5090): frontend/server.py reads its start settings from the environment,
+    # exactly as the fast27 systemd units do (see ENV_NAMES in its launch.py)
+    "mkyt": [
+        {"key": "max_tokens", "label": "Context limit (tokens)", "type": "int", "default": 262144},
+        {"key": "kv_dtype", "label": "KV cache type", "type": "select", "default": "nvfp4",
+         "choices": ["nvfp4", "fp8", "bf16"]},
+        {"key": "spec", "label": "Speculative decoding (DFlash2)", "type": "select", "default": "dflash2",
+         "choices": ["dflash2", "none"]},
+        {"key": "vision", "label": "Vision tower", "type": "select", "default": "host",
+         "choices": ["host", "fp8", "bf16", "off"]},
+        {"key": "max_seqs", "label": "Concurrent requests (1-8)", "type": "int", "default": 8},
+        {"key": "vram_budget_gib", "label": "VRAM budget in GiB (blank = the whole card)", "type": "text",
+         "default": ""},
+    ],
 }
 FIELDS["basalt-old"] = FIELDS["basalt"]
 
@@ -123,7 +137,8 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
     w = p.get("weights")
     if not w:
         raise ValueError("no weights file chosen")
-    env = {str(k): str(v) for k, v in (p.get("env") or {}).items()}
+    env = {str(k): str(v) for k, v in (eng.get("env") or {}).items()}   # the engine's own settings first
+    env.update({str(k): str(v) for k, v in (p.get("env") or {}).items()})
     extra = shlex.split(p.get("extra_args") or "")
 
     if p["engine"] == "llamacpp":
@@ -185,6 +200,19 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
         gen.write_text(json.dumps(cfg, indent=1))
         a = [eng["python"], "serve/server.py", "--engine", "strata", "--config", str(gen),
              "--host", host, "--port", port]
+        return a + extra, eng.get("cwd"), env
+
+    if p["engine"] == "mkyt":
+        # frontend/server.py takes everything from the environment (HOST, PORT, WEIGHTS, KV_DTYPE, ...),
+        # the same way the fast27 systemd units start it. WEIGHTS names the model *directory*: the weights
+        # file chosen in the profile stands for its folder.
+        a = [eng["python"], "frontend/server.py"]
+        wdir = w if os.path.isdir(w) else os.path.dirname(w)
+        env.update({"HOST": host, "PORT": port, "SERVED_MODEL_NAME": slug, "WEIGHTS": wdir,
+                    "MAX_TOKENS": str(o("max_tokens")), "KV_DTYPE": str(o("kv_dtype")),
+                    "SPEC": str(o("spec")), "VISION": str(o("vision")), "MAX_SEQS": str(o("max_seqs"))})
+        if str(o("vram_budget_gib")).strip():
+            env["VRAM_BUDGET_GIB"] = str(o("vram_budget_gib")).strip()
         return a + extra, eng.get("cwd"), env
 
     raise ValueError(f"no command builder for {p['engine']}")

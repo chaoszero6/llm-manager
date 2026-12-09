@@ -120,6 +120,7 @@ tr:last-child td { border-bottom: 0; }
 .badge.cloud { color: var(--accent); font-weight: 600; }
 .cloud-policy { display: flex; gap: 10px 24px; align-items: flex-end; flex-wrap: wrap; margin-bottom: 10px; }
 .cloud-policy select { min-width: 300px; }
+.cloud-policy #cloudLocalHint { flex: 1 1 100%; line-height: 1.5; }
 #cloudList .row-title { min-width: 0; flex: 0 1 auto; }
 .detail { padding: 14px 16px; min-width: 0; }
 .empty { padding: 60px 20px; text-align: center; color: var(--muted); }

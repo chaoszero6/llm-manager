@@ -46,9 +46,11 @@
         <select id="cloudBusy">
           <option value="off">Don't use the cloud (CPU fallback, or wait)</option>
           <option value="first">Use the cloud at once (before the CPU fallback)</option>
+          <option value="local">Local GPU only; the cloud only if it can't have the GPU (never a CPU model)</option>
           <option value="last">CPU fallback first; the cloud if there is none (instead of waiting)</option>
         </select></label>
       <label class="check"><input type="checkbox" id="cloudErr"> Also when the local model fails: it can't start, the wait for the GPU runs out, or its engine errors</label>
+      <span class="muted" id="cloudLocalHint" hidden>“Local GPU only”: a request waits for a render or ComfyUI job and loads the local GPU model as usual. The cloud answers only when the local model can't have the card at all: GPU memory held outside the manager, another GPU model busy, or the wait runs out. No CPU fallback is used in this mode, whatever <code>model_fallbacks</code> says.</span>
     </div>
     <div id="cloudList" class="list"></div>
   </section>

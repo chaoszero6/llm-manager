@@ -73,7 +73,8 @@ def validate(p: dict, existing_slug: str | None = None) -> dict:
             raise ValueError(f"{k}: {v} is not inside the model library")
     if not p["weights"]:
         raise ValueError("choose a weights file")
-    fmt = "basalt" if p["weights"].lower().endswith(".basalt") else "gguf"
+    wl = p["weights"].lower()
+    fmt = "basalt" if wl.endswith(".basalt") else "safetensors" if wl.endswith(".safetensors") else "gguf"
     if fmt not in eng[p["engine"]]["formats"]:
         raise ValueError(f"{eng[p['engine']]['label']} cannot run a .{fmt} file")
     aliases = [a.strip() for a in (p.get("aliases") or []) if a.strip()]

@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .config import SETTINGS
 
-SPLIT = re.compile(r"^(?P<stem>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.gguf$", re.I)
+SPLIT = re.compile(r"^(?P<stem>.+)-(?P<part>\d{5})-of-(?P<total>\d{5})\.(?P<ext>gguf|safetensors)$", re.I)
 _cache = {"at": 0.0, "models": []}
 
 
@@ -17,6 +17,8 @@ def _root_dev() -> int:
 def _kind(name: str) -> str | None:
     low = name.lower()
     if low.endswith(".basalt"):
+        return "weights"
+    if low.endswith(".safetensors"):
         return "weights"
     if not low.endswith(".gguf"):
         return None
@@ -40,7 +42,7 @@ def _entry(path: Path, folder_files: set[str]) -> dict | None:
             return None                       # only the first part stands for a split file
         parts = int(m.group("total"))
         for i in range(1, parts + 1):
-            pn = f"{m.group('stem')}-{i:05d}-of-{m.group('total')}.gguf"
+            pn = f"{m.group('stem')}-{i:05d}-of-{m.group('total')}.{m.group('ext')}"
             p = path.with_name(pn)
             if pn + ".aria2" in folder_files:
                 downloading = True
@@ -54,7 +56,8 @@ def _entry(path: Path, folder_files: set[str]) -> dict | None:
         except OSError:
             return None
     return {"name": name, "path": str(path), "size": size, "parts": parts, "downloading": downloading,
-            "format": "basalt" if name.lower().endswith(".basalt") else "gguf"}
+            "format": ("basalt" if name.lower().endswith(".basalt")
+                       else "safetensors" if name.lower().endswith(".safetensors") else "gguf")}
 
 
 def _scan_folder(folder: Path, model_id: str, dev: int) -> dict | None:

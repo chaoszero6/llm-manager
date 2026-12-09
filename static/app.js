@@ -344,7 +344,8 @@ function renderProfiles() {
     const st = p.missing.length ? "missing" : p.status;
     const busy = p.status === "starting" || p.status === "running" || p.status === "stopping";
     const phase = rt && rt.phase && (p.status === "starting" || p.status === "stopping") ? ` · ${esc(rt.phase)}` : "";
-    const extras = [p.mmproj ? "vision" : "", p.draft ? "MTP/draft" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
+    const visionOn = !!(p.mmproj || (p.options && p.options.vision && p.options.vision !== "off"));
+    const extras = [visionOn ? "vision" : "", p.draft ? "MTP/draft" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
     const info = rt && busy ? ` · up ${ago(rt.started_at)}${rt.restarts ? ` · ${rt.restarts} restarts` : ""}${rt.active_requests ? ` · ${rt.active_requests} active` : ""}` : "";
     return `<div class="row" data-slug="${esc(p.slug)}">
       <div class="row-main">
@@ -461,8 +462,8 @@ $("#logDlg").addEventListener("close", () => clearInterval(logTimer));
 
 // ---------------- editor ----------------
 const form = $("#editForm");
-const fmtOf = (path) => (path || "").toLowerCase().endsWith(".basalt") ? "basalt" : "gguf";
-const slugify = (s) => s.toLowerCase().replace(/\.gguf$|\.basalt$/, "").replace(/-0000\d-of-0000\d$/, "").replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
+const fmtOf = (path) => { const l = (path || "").toLowerCase(); return l.endsWith(".basalt") ? "basalt" : l.endsWith(".safetensors") ? "safetensors" : "gguf"; };
+const slugify = (s) => s.toLowerCase().replace(/\.(gguf|basalt|safetensors)$/, "").replace(/-0000\d-of-0000\d$/, "").replace(/[^a-z0-9._-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 60);
 
 function fillSelect(sel, items, value, noneLabel) {
   sel.innerHTML = (noneLabel ? `<option value="">${noneLabel}</option>` : "") +
@@ -504,7 +505,7 @@ function openEditor(p, weightsPath, modelId) {
   fillSelect(form.mmproj, groups("mmproj", model), p ? p.mmproj : (state.models.find((m) => m.id === model)?.mmproj[0]?.path || ""), "none");
   const draftGroups = groups("mtp", model).concat(groups("weights", model, (f) => f.format === "gguf" && f.size < 8e9).map((g) => ({ ...g, label: g.label + " · draft model" })));
   fillSelect(form.draft, draftGroups, p ? p.draft : "", "none");
-  form.name.value = p ? p.name : base(weights).replace(/\.(gguf|basalt)$/i, "");
+  form.name.value = p ? p.name : base(weights).replace(/\.(gguf|basalt|safetensors)$/i, "");
   form.slug.value = p ? p.slug : slugify(base(weights));
   form.slug.disabled = !!p;
   form.aliases.value = p ? p.aliases.join(", ") : "";
@@ -568,6 +569,7 @@ async function loadCloud() { cloud.cfg = await api("GET", "/api/cloud"); renderC
 function renderCloud() {
   const c = cloud.cfg; if (!c) return;
   $("#cloudBusy").value = c.on_gpu_busy; $("#cloudErr").checked = c.on_error;
+  $("#cloudLocalHint").hidden = c.on_gpu_busy !== "local";
   $("#cloudList").innerHTML = c.providers.map((p, i) => `<div class="row" data-i="${i}">
       <div class="row-main">
         <div class="row-title" title="${esc(p.base_url)}">${esc(p.name)}<div class="row-sub">${esc("cloud:" + p.slug)}${Object.keys(p.headers || {}).length ? " · + " + esc(Object.keys(p.headers).join(", ")) : ""}</div></div>
@@ -592,7 +594,9 @@ async function saveCloud(providers, extra = {}) {
                                                providers, ...extra });
   renderCloud();
 }
-$("#cloudBusy").onchange = $("#cloudErr").onchange = () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message));
+$("#cloudBusy").onchange = () => { $("#cloudLocalHint").hidden = $("#cloudBusy").value !== "local"; };
+$("#cloudBusy").addEventListener("change", () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message)));
+$("#cloudErr").onchange = () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message));
 $("#cloudList").addEventListener("click", async (ev) => {
   const b = ev.target.closest("[data-cact]"); if (!b) return;
   const row = b.closest("[data-i]"), i = +row.dataset.i, ps = cloud.cfg.providers.map(strip), p = ps[i];

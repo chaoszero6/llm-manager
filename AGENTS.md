@@ -167,6 +167,27 @@ Do nothing. The LLM is not reloaded when ComfyUI finishes. The next `/v1` reques
 ComfyUI. ComfyUI unloads its own models after `comfyui_idle_free_min` idle minutes (5 today) without stopping. To
 do that now: `POST /api/comfyui/free` (409 while it has a job).
 
+## The mkyt engine (fast27)
+
+`fast27.service` and `fast27-uncensored.service` run the Qwen3.8-27B NVFP4 checkpoints on the mkyt engine
+(`/root/research/tools/qwen3-27b-5090`: C++/CUDA kernels with a Python server in front, OpenAI- and
+Anthropic-compatible). They are the page's **System services**: start, stop and read their logs there. An LLM load
+stops them (they are in `gpu_conflict_units`), and starting one from the page stops a manager model first.
+
+Both fast27 checkpoints are **profiles** as well (engine `mkyt`): `fast27-uncensored` (port 8602, the
+`preetpatel/Qwen3.8-27B-Uncensored-NVFP4` checkpoint) and `fast27` (port 8603, the `gdnfp4` weights
+`fast27.service` serves). The manager runs the same server as its own child process, so each gets everything a
+profile gets — `/v1` on demand, GPU handover, idle auto-stop, crash restarts, abort. A unit and its profile take
+turns on the card like any two GPU models. Their weights are links in the model library
+(`Qwen3.8-27B-Uncensored-NVFP4/model.safetensors` and `Qwen3.8-27B-NVFP4-GDN/model-00001-of-00005.safetensors` →
+the HF cache snapshots the units serve); the engine reads its settings (context limit, KV type, DFlash2, vision,
+concurrent requests, VRAM budget) from the profile's options as environment variables, exactly as the units do
+(`engines.json` holds the engine's own static env: `Q27_LIB`, `LD_LIBRARY_PATH`, `HF_HOME`, `HF_HUB_OFFLINE`).
+
+Both are **vision models**: the engine's built-in vision tower is on in both profiles (`vision: "host"`, the
+same default the units run with), so `image_url` parts (data URLs or http(s) URLs, any format PIL reads) in a
+`/v1` request reach the model as-is. The manager's `mmproj` (llama.cpp projector) is not involved.
+
 ## Lock files
 
 A pipeline that owns the GPU for longer than one ComfyUI job holds an `flock` on a file for its whole run. The
