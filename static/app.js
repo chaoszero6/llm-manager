@@ -416,6 +416,7 @@ $("#rescanBtn").onclick = async () => { state.models = await api("GET", "/api/mo
 let servicesTimer = null;
 async function loadServices() {
   const list = await api("GET", "/api/system-services");
+  $("#servicesSec").hidden = !list.length;
   // status is checked: "running" only once the server answers a test request, "stopped" once its processes are gone
   $("#services").innerHTML = list.map((s) => {
     const st = s.status || s.state;
@@ -428,7 +429,7 @@ async function loadServices() {
       ${s.detail && st !== "running" ? `<span class="muted">${esc(s.detail)}</span>` : ""}<span class="spacer"></span>
       ${btn}<button class="btn small ghost" data-v="logs">Logs</button></div>
       ${s.error ? `<div class="error">${esc(s.error)}</div>` : ""}</div>`;
-  }).join("") || '<div class="row muted">None installed.</div>';
+  }).join("");
   // follow a start or stop closely until it is checked done
   clearTimeout(servicesTimer);
   if (list.some((s) => s.status === "starting" || s.status === "stopping")) servicesTimer = setTimeout(loadServices, 3000);

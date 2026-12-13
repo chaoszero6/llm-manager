@@ -92,7 +92,7 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
    - **Cloud fallback:** if one is set up (see "Cloud fallback" below), the request may go to a cloud LLM
      instead, before or after the CPU fallback.
 2. **If the GPU is free, it is cleared.** An idle ComfyUI (`comfyui.service`, `comfyui-shared.service`), any other
-   GPU model and the old GPU LLM services are stopped. The manager waits for VRAM to drop, then loads the model.
+   GPU model and any unit in `gpu_conflict_units` are stopped. The manager waits for VRAM to drop, then loads the model.
    A load can take minutes.
 
 **So:** set long client timeouts (an hour if you want to wait out a long ComfyUI job), and treat 503 as "try again later", not as an error. A 503 also
@@ -250,23 +250,23 @@ ComfyUI**), and a loaded one shows a "shares card" badge.
 
 ## The mkyt engine (fast27)
 
-`fast27.service` and `fast27-uncensored.service` run the Qwen3.8-27B NVFP4 checkpoints on the mkyt engine
-(`/root/research/tools/qwen3-27b-5090`: C++/CUDA kernels with a Python server in front, OpenAI- and
-Anthropic-compatible). They are the page's **System services**: start, stop and read their logs there. An LLM load
-stops them (they are in `gpu_conflict_units`), and starting one from the page stops a manager model first.
+The mkyt engine (`/root/research/tools/qwen3-27b-5090`: C++/CUDA kernels with a Python server in front, OpenAI- and
+Anthropic-compatible) runs the Qwen3.8-27B NVFP4 checkpoints. Both are **profiles**: `fast27-uncensored` (port 8602,
+the `preetpatel/Qwen3.8-27B-Uncensored-NVFP4` checkpoint) and `fast27` (port 8603, the `gdnfp4` weights). The manager
+runs the server as its own child process, so each gets everything a profile gets — `/v1` on demand, GPU handover, idle
+auto-stop, crash restarts, abort. To set one up again, pick its weights in the page's **Library**.
 
-Both fast27 checkpoints are **profiles** as well (engine `mkyt`): `fast27-uncensored` (port 8602, the
-`preetpatel/Qwen3.8-27B-Uncensored-NVFP4` checkpoint) and `fast27` (port 8603, the `gdnfp4` weights
-`fast27.service` serves). The manager runs the same server as its own child process, so each gets everything a
-profile gets — `/v1` on demand, GPU handover, idle auto-stop, crash restarts, abort. A unit and its profile take
-turns on the card like any two GPU models. Their weights are links in the model library
+There are **no LLM systemd units** any more (removed on 2026-12-13, with the old ninfer, llama.cpp and LFM3 ones; the
+files are in `/etc/llm-manager/backup-20261213-services/units`). Don't add new ones: make a profile. If one is ever
+needed, `system_services` and `gpu_conflict_units` in settings make the manager show it and clear it off the card.
+
+The profiles' weights are links in the model library
 (`Qwen3.8-27B-Uncensored-NVFP4/model.safetensors` and `Qwen3.8-27B-NVFP4-GDN/model-00001-of-00005.safetensors` →
-the HF cache snapshots the units serve); the engine reads its settings (context limit, KV type, DFlash2, vision,
-concurrent requests, VRAM budget) from the profile's options as environment variables, exactly as the units do
+the HF cache snapshots); the engine reads its settings (context limit, KV type, DFlash2, vision,
+concurrent requests, VRAM budget) from the profile's options as environment variables
 (`engines.json` holds the engine's own static env: `Q27_LIB`, `LD_LIBRARY_PATH`, `HF_HOME`, `HF_HUB_OFFLINE`).
 
-Both are **vision models**: the engine's built-in vision tower is on in both profiles (`vision: "host"`, the
-same default the units run with), so `image_url` parts (data URLs or http(s) URLs, any format PIL reads) in a
+Both are **vision models**: the engine's built-in vision tower is on in both profiles (`vision: "host"`), so `image_url` parts (data URLs or http(s) URLs, any format PIL reads) in a
 `/v1` request reach the model as-is. The manager's `mmproj` (llama.cpp projector) is not involved.
 
 ## Lock files
@@ -316,6 +316,6 @@ requests live.
 - A prompt posted straight to :8188 takes no place in line; it counts once it is in ComfyUI's queue.
 - `/api/comfyui/start` starts `comfyui.service` only. `comfyui-shared.service` is stopped by LLM loads but never
   started by the manager.
-- `/api/comfyui/start` stops only manager-run models, not the old GPU LLM services in `gpu_conflict_units` (such
-  as `fast27.service`). An LLM load does stop those.
+- `/api/comfyui/start` stops only manager-run models, not units in `gpu_conflict_units` (none today). An LLM load does
+  stop those.
 - An LLM load stops ComfyUI rather than unloading it, so the next image job pays ComfyUI's cold start.

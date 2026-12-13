@@ -71,19 +71,11 @@ DEFAULT_SETTINGS = {
     # a ComfyUI started through the manager is held for whoever asked until its first job, for at most this long:
     # an LLM load in that gap would otherwise stop it before the job is queued
     "comfyui_start_hold_s": 120,
-    # older LLM services shown in the page (start/stop/logs only); gpu=true ones are stopped before a GPU model starts
-    "system_services": [
-        {"unit": "fast27-uncensored.service", "gpu": True},
-        {"unit": "fast27.service", "gpu": True},
-    ],
+    # LLM systemd units to show in the page (start/stop/logs only), as {"unit": "x.service", "gpu": true}; gpu=true ones
+    # are stopped before a GPU model starts. None today: every LLM is a profile.
+    "system_services": [],
     # other GPU LLM units that must not hold the card while a manager model runs
-    "gpu_conflict_units": [
-        "fast27.service", "fast27-uncensored.service", "fast27-shared.service", "fast27-uncensored-shared.service",
-        "ninfer.service", "ninfer-us.service", "ninfer-us-sidecar.service", "ninfer-qwen36-35b.service",
-        "qwen3.8-27b-nvfp4-cuda.service", "qwen3.8-27b-nvfp4us-cuda.service", "qwen3.8-27b-q6k-cuda.service",
-        "qwen3.8-27b-q6kus-cuda.service", "qwen3.8-27b-q8us-cuda.service", "qwen3.8-27b-q6kxl-unsloth-cuda.service",
-        "llama-qwen35-35b-unc.service", "lfm25-24b-q8-cuda.service",
-    ],
+    "gpu_conflict_units": [],
     # Hugging Face downloads: files go into ComfyUI's model folders. On "hdd" the bytes are stored under
     # download_store_hdd/<folder>/ and a link is put in the ComfyUI folder; on "ssd" they go there directly.
     "comfy_models_root": "/opt/comfyui/models",
