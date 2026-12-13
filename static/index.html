@@ -36,21 +36,69 @@
 
   <section>
     <div class="section-head">
-      <h2>Cloud fallback</h2>
-      <span class="muted">A cloud LLM answers when the local model can't. Agents can also ask for it as <code>model: "cloud"</code> or <code>"cloud:&lt;name&gt;"</code>.</span>
+      <h2>GPU turns</h2>
+      <span class="muted">The LLM and ComfyUI take turns on the card. ComfyUI goes first when both want it.</span>
+    </div>
+    <div class="row">
+      <div class="settings">
+        <label class="check wide"><input type="checkbox" id="turnStrict"> Strict turns: never an LLM and ComfyUI on the card together, whatever a profile's “Share the card” says</label>
+        <label>An LLM request waits for ComfyUI for up to (minutes)<input id="turnLlm" type="number" min="0" max="1440"></label>
+        <label>ComfyUI waits for running LLM answers for up to (minutes)<input id="turnComfy" type="number" min="0" max="60"></label>
+        <span class="muted wide">After that the LLM request gets “503, try again later”; the program asking for ComfyUI gets “409” and keeps its place for a minute. Programs that give up sooner by themselves are not affected by a longer wait here.</span>
+      </div>
+      <p id="turnMsg" class="save-msg"></p>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Smart LLM</h2>
+      <span class="muted">Choose the model <code>smart-llm</code> in an app and each request goes to the model that fits it. Any other model name is used as it is.</span>
+      <span class="spacer"></span>
+      <button id="smartReset" class="btn ghost small">Reset to defaults</button>
+    </div>
+    <div class="row">
+      <div class="settings">
+        <label class="check"><input type="checkbox" id="smartOn"> Smart routing on (off: <code>smart-llm</code> is the local model)</label>
+        <label class="check"><input type="checkbox" id="smartClaude"> Claude may be used</label>
+        <label>Who sorts the requests
+          <select id="smartSort"><option value="local">The loaded local model if it is idle, else keywords</option><option value="rules">Keywords only</option></select></label>
+        <label>Most Claude requests in 5 hours (0 = no limit)<input id="smartCap" type="number" min="0"></label>
+        <label>Stop at this much of Claude's 5-hour limit (%, 0 = off)<input id="smart5h" type="number" min="0" max="100"></label>
+        <label>Stop at this much of Claude's weekly limit (%, 0 = off)<input id="smartWeek" type="number" min="0" max="100"></label>
+      </div>
+      <p class="muted" id="smartUse"></p>
+      <div class="table-wrap"><table class="routes">
+        <thead><tr><th>On</th><th>Kind of request</th><th>Goes to</th><th>Model</th><th>Effort</th><th title="Most requests in 5 hours; 0 = no limit">Cap / 5 h</th><th class="num">Used</th><th>Keywords (comma-separated)</th></tr></thead>
+        <tbody id="smartRows"></tbody></table></div>
+      <datalist id="claudeModels"></datalist>
+      <p class="muted">When a model can't be used (off, over its cap, Claude's limit reached, or the request carries an agent's tools), the next one down answers: Opus → Sonnet → Haiku → local.</p>
+      <p id="smartMsg" class="save-msg"></p>
+      <form id="smartTry" class="hub-form"><input id="smartText" placeholder="Try a prompt: see where it would go, without sending it" autocomplete="off"><button class="btn">Try</button></form>
+      <p id="smartOut" class="muted"></p>
+    </div>
+  </section>
+
+  <section>
+    <div class="section-head">
+      <h2>Cloud</h2>
+      <span class="muted">Claude and other cloud LLMs. Agents can ask for one as <code>model: "cloud:&lt;name&gt;"</code>; Smart LLM uses them; they can also stand in for the local model.</span>
       <span class="spacer"></span>
       <button id="cloudAdd" class="btn ghost small">Add provider</button>
     </div>
     <div class="cloud-policy">
-      <label>When the GPU is taken and the model isn't loaded
+      <label>While ComfyUI (or a render) has the GPU
         <select id="cloudBusy">
-          <option value="off">Don't use the cloud (CPU fallback, or wait)</option>
-          <option value="first">Use the cloud at once (before the CPU fallback)</option>
-          <option value="local">Local GPU only; the cloud only if it can't have the GPU (never a CPU model)</option>
-          <option value="last">CPU fallback first; the cloud if there is none (instead of waiting)</option>
+          <option value="off">Wait for it to finish, then answer with the local model</option>
+          <option value="first">Use the cloud at once</option>
+          <option value="local">Wait; the cloud only if the local model can't have the GPU at all</option>
+          <option value="last">A CPU model if one is set up, else the cloud</option>
         </select></label>
+      <label id="cloudFirstBox">Which cloud
+        <select id="cloudFirst"></select></label>
       <label class="check"><input type="checkbox" id="cloudErr"> Also when the local model fails: it can't start, the wait for the GPU runs out, or its engine errors</label>
-      <span class="muted" id="cloudLocalHint" hidden>“Local GPU only”: a request waits for a render or ComfyUI job and loads the local GPU model as usual. The cloud answers only when the local model can't have the card at all: GPU memory held outside the manager, another GPU model busy, or the wait runs out. No CPU fallback is used in this mode, whatever <code>model_fallbacks</code> says.</span>
+      <span class="error" id="cloudNone" hidden>No provider may stand in for the local model, so requests wait. Turn on “May stand in for local models” in a provider to change that.</span>
+      <span class="muted" id="cloudLocalHint" hidden>A request waits for a render or ComfyUI job and loads the local GPU model as usual. The cloud answers only when the local model can't have the card at all: GPU memory held outside the manager, another GPU model busy, or the wait runs out. No CPU fallback is used in this mode, whatever <code>model_fallbacks</code> says.</span>
     </div>
     <div id="cloudList" class="list"></div>
   </section>
@@ -142,13 +190,16 @@
       <label>Name (id)<input name="slug" pattern="[a-z0-9][a-z0-9._-]*" required placeholder="claude"></label>
       <label>Display name<input name="name" placeholder="Claude"></label>
       <label>API<select name="kind">
+        <option value="claude-code">Claude subscription (this machine's Claude Code sign-in)</option>
         <option value="anthropic">Claude API (Anthropic key)</option>
         <option value="openai">OpenAI-compatible (OpenAI, OpenRouter, opencode, …)</option></select></label>
-      <label>Model<input name="model" required placeholder="claude-opus-5-5"></label>
-      <label class="wide">Base URL<input name="base_url" placeholder="https://api.anthropic.com"></label>
-      <label class="wide">API key<input name="api_key" type="password" autocomplete="off" placeholder="paste the key"></label>
-      <label class="wide"><span>Extra headers, one <code>Name: value</code> a line (opencode go needs <code>x-opencode-session: &lt;name&gt;</code>)</span><textarea name="headers" rows="2" placeholder="x-opencode-session: llm-manager"></textarea></label>
+      <label>Model<input name="model" required placeholder="claude-opus-5-5" list="claudeModels"></label>
+      <label class="wide" data-key>Base URL<input name="base_url" placeholder="https://api.anthropic.com"></label>
+      <label class="wide" data-key>API key<input name="api_key" type="password" autocomplete="off" placeholder="paste the key"></label>
+      <label class="wide" data-key><span>Extra headers, one <code>Name: value</code> a line (opencode go needs <code>x-opencode-session: &lt;name&gt;</code>)</span><textarea name="headers" rows="2" placeholder="x-opencode-session: llm-manager"></textarea></label>
+      <label class="wide" data-key><span>Minimum output tokens (a reasoning model thinks first: a request asking for fewer gets this many, so it isn't cut off empty; 0 = as asked)</span><input name="min_tokens" type="number" min="0" max="200000" step="256" placeholder="0"></label>
       <label class="check wide"><input type="checkbox" name="enabled" checked> Enabled</label>
+      <label class="check wide"><input type="checkbox" name="fallback"> May stand in for local models: requests that name a local model can go here when the GPU is busy or that model fails (as set under Cloud)</label>
     </div>
     <p class="muted small" id="cloudHint"></p>
     <p id="cloudError" class="error"></p>

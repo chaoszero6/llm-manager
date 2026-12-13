@@ -17,11 +17,11 @@ import re
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
-from . import audio, cloud, engines, hub, library, profiles, system
+from . import audio, claude_cli, cloud, engines, hub, library, profiles, router, system, usage
 from .downloads import DL
 from .monitor import DONE, MON
 from .config import LOG_DIR, SETTINGS, SETTINGS_FILE, STATIC_DIR, api_key, write_json
-from .supervisor import SUP, Busy
+from .supervisor import SUP, Busy, Gone
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
@@ -49,8 +49,17 @@ async def lifespan(app: FastAPI):
     await CLIENT.aclose()
 
 
+class Static(StaticFiles):
+    """Not an http middleware: that would hide a caller's hang-up from the handlers (request.is_disconnected)."""
+
+    async def get_response(self, path, scope):
+        resp = await super().get_response(path, scope)
+        resp.headers["Cache-Control"] = "no-cache"     # always ask; unchanged files answer 304
+        return resp
+
+
 app = FastAPI(title="LLM manager", lifespan=lifespan)
-app.mount("/static", StaticFiles(directory=STATIC_DIR), name="static")
+app.mount("/static", Static(directory=STATIC_DIR), name="static")
 
 
 def err(status: int, msg: str) -> JSONResponse:
@@ -73,14 +82,6 @@ def _page(name: str) -> HTMLResponse:
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
-@app.middleware("http")
-async def revalidate_static(request: Request, call_next):
-    resp = await call_next(request)
-    if request.url.path.startswith("/static/"):
-        resp.headers["Cache-Control"] = "no-cache"     # always ask; unchanged files answer 304
-    return resp
-
-
 @app.get("/")
 async def page():
     return _page("index.html")
@@ -101,6 +102,7 @@ async def status():
             "render": system.render_busy(), "comfyui": {u: c["unit_state"] for u, c in comfy.items()},
             "comfyui_status": comfy,
             "comfyui_vram": {**SUP.comfy, "auto_free_min": SETTINGS.get("comfyui_idle_free_min", 0)} if SUP.comfy else None,
+            "comfyui_next": SUP.comfy_next(),      # ComfyUI waits for LLM answers to end (text), or null
             "running": [p.info() for p in SUP.procs.values() if p.status != "stopped"],
             "events": SUP.events[-30:]}
 
@@ -128,7 +130,7 @@ def _profile_view(p: dict) -> dict:
         cmd_error = ""
     except ValueError as e:
         argv, cmd_error = [], str(e)
-    return {**p, "status": proc.status if proc else "stopped", "error": (proc.error if proc else "") or cmd_error,
+    return {**p, "shares_card": profiles.shares_card(p), "status": proc.status if proc else "stopped", "error": (proc.error if proc else "") or cmd_error,
             "runtime": proc.info() if proc else None, "missing": profiles.missing_files(p), "argv": argv}
 
 
@@ -260,9 +262,22 @@ async def cloud_put(request: Request):
 async def cloud_test(request: Request):
     """{"slug": provider}: a tiny real request ("Reply with OK") to check the URL, key and model."""
     slug = str((await request.json()).get("slug") or "")
-    p = next((x for x in cloud.load()["providers"] if x["slug"] == slug), None)
+    p = cloud.get(slug)
     if not p:
         return err(404, f"no provider {slug}")
+    if p["kind"] == claude_cli.KIND:
+        t0, (path, body) = time.time(), cloud.test_body(p)
+        try:
+            a = await claude_cli.ask({**p, "effort": "low"}, path, body)
+        except claude_cli.CliError as e:
+            return {"ok": False, "error": str(e)}
+        try:
+            data = json.loads(b"".join([c async for c in a.aiter_raw()]))
+        finally:
+            await a.aclose()
+        usage.record(p["slug"], p["kind"], p["model"])
+        return {"ok": True, "status": 200, "ms": round((time.time() - t0) * 1000), "model": p["model"],
+                "text": "".join(b.get("text", "") for b in data["content"])[:200]}
     if not p.get("api_key"):
         return err(400, f"{slug} has no API key")
     path, body = cloud.test_body(p)
@@ -284,6 +299,46 @@ async def cloud_test(request: Request):
     else:
         text = ((data.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
     return {"ok": True, "status": r.status_code, "ms": ms, "text": str(text)[:200], "model": data.get("model")}
+
+
+# ---------------- smart-llm: the router ----------------
+@app.get("/api/router")
+async def router_get():
+    return router.view()
+
+
+@app.put("/api/router")
+async def router_put(request: Request):
+    """{enabled, allow_claude, classifier, claude_cap_5h, claude_max_5h_pct, claude_max_week_pct, tiers: {<tier>:
+    {enabled, provider, model, effort, cap_5h, keywords}}}; what is left out stays as it is."""
+    try:
+        router.update(await request.json())
+    except (ValueError, TypeError, AttributeError) as e:
+        return err(400, str(e))
+    SUP.note("smart-llm settings changed")
+    return router.view()
+
+
+@app.post("/api/router/reset")
+async def router_reset():
+    router.reset()
+    SUP.note("smart-llm settings reset to the defaults")
+    return router.view()
+
+
+@app.post("/api/router/test")
+async def router_test(request: Request):
+    """{"text": ..., "system"?: ..., "tools"?: true}: where such a request would go. It is not sent anywhere."""
+    d = await request.json()
+    if not isinstance(d, dict) or not str(d.get("text") or "").strip():
+        return err(400, "text is empty")
+    body = {"messages": [{"role": "system", "content": str(d.get("system") or "")},
+                         {"role": "user", "content": str(d["text"])}]}
+    if d.get("tools"):
+        body["tools"] = [{}]
+    r = await router.decide("chat/completions", body, "", SUP, CLIENT, remember=False)
+    return {"tier": r["tier"], "why": r["why"], "skipped": r["skipped"],
+            "order": [f"{p['name']}: {p['model']}" for p in r["cloud"]] + [f"local: {r['local'] or 'the current model'}"]}
 
 
 @app.post("/api/monitor/requests/{rid}/abort")
@@ -312,6 +367,37 @@ async def monitor_clear():
 
 
 # ---------------- GPU / ComfyUI / system services ----------------
+GPU_TURNS = {"comfyui_wait_s": 86400, "comfyui_llm_wait_s": 3600}      # seconds, and the most each may be
+
+
+@app.get("/api/gpu-turns")
+async def gpu_turns():
+    return {"gpu_strict_turns": bool(SETTINGS["gpu_strict_turns"]), **{k: SETTINGS[k] for k in GPU_TURNS}}
+
+
+@app.put("/api/gpu-turns")
+async def gpu_turns_put(request: Request):
+    """{gpu_strict_turns, comfyui_wait_s, comfyui_llm_wait_s}, saved in settings.json and used at once."""
+    d = await request.json()
+    if not isinstance(d, dict):
+        return err(400, "expected an object")
+    new = {}
+    for k, most in GPU_TURNS.items():
+        if k in d:
+            try:
+                new[k] = int(d[k])
+            except (TypeError, ValueError):
+                return err(400, f"{k} must be a whole number of seconds")
+            if not 0 <= new[k] <= most:
+                return err(400, f"{k} must be 0..{most}")
+    if "gpu_strict_turns" in d:
+        new["gpu_strict_turns"] = bool(d["gpu_strict_turns"])
+    SETTINGS.update(new)
+    write_json(SETTINGS_FILE, SETTINGS)
+    SUP.note("GPU turn settings changed")
+    return await gpu_turns()
+
+
 @app.post("/api/gpu/yield")
 async def gpu_yield():
     return {"stopped": await SUP.yield_gpu(reason="GPU yield requested by another pipeline")}
@@ -361,6 +447,7 @@ async def comfyui_auto_free(body: dict):
 async def comfyui(verb: str, request: Request, force: bool = False, wait: bool = False):
     """start returns at once (status "starting" until the API answers); with wait=true it returns once ComfyUI
     answers, or 504 if it did not. stop returns once the service is checked to be gone.
+    With force=true a start first waits for running LLM answers to end (comfyui_llm_wait_s, then 409).
     A render that holds its lock may start ComfyUI for itself: the caller is looked up from the connection."""
     unit = SETTINGS["comfyui_units"][0]
     if verb not in ("start", "stop"):
@@ -369,7 +456,9 @@ async def comfyui(verb: str, request: Request, force: bool = False, wait: bool =
         c = request.client
         caller = await asyncio.to_thread(system.peer_pid, c.host if c else None, c.port if c else None)
         try:
-            ok = await SUP.comfy_start(unit, force=force, wait=wait, caller=caller)
+            ok = await SUP.comfy_start(unit, force=force, wait=wait, caller=caller, gone=request.is_disconnected)
+        except Gone:
+            return err(ABORT_STATUS, "the caller hung up")
         except Busy as e:
             return err(409, f"GPU busy: {e}")
         except ValueError as e:
@@ -495,10 +584,12 @@ async def v1_models(request: Request):
         for name in [p["slug"]] + p.get("aliases", []):
             data.append({"id": name, "object": "model", "owned_by": "llm-manager", "profile": p["slug"],
                          "status": SUP.status(p["slug"])})
-    cps = [p for p in cloud.load()["providers"] if p.get("enabled") and p.get("api_key")]
-    if cps:
-        data.append({"id": "cloud", "object": "model", "owned_by": "llm-manager", "profile": cloud.PREFIX + cps[0]["slug"],
-                     "status": "cloud"})
+    data.append({"id": profiles.SMART, "object": "model", "owned_by": "llm-manager", "profile": "",
+                 "status": "router" if router.load()["enabled"] else "router off: local model"})
+    cps = [p for p in cloud.load()["providers"] if cloud.ready(p)]
+    if auto := [p for p in cps if cloud.may_fall_back(p)]:
+        data.append({"id": "cloud", "object": "model", "owned_by": "llm-manager",
+                     "profile": cloud.PREFIX + auto[0]["slug"], "status": "cloud"})
     for p in cps:
         data.append({"id": cloud.PREFIX + p["slug"], "object": "model", "owned_by": "llm-manager",
                      "profile": cloud.PREFIX + p["slug"], "status": "cloud", "upstream_model": p["model"]})
@@ -597,7 +688,10 @@ async def _or_abort(rec, aw, cancel: bool = True):
     finally:
         stop.cancel()
     if task in done:
-        return task.result()
+        try:
+            return task.result()
+        except Gone:
+            raise Aborted from None
     if cancel:
         task.cancel()
     else:
@@ -650,8 +744,14 @@ def _relay(rec, upstream, path: str, label: str, on_chunk=None, on_end=None) -> 
                              media_type=upstream.headers.get("content-type", "application/json"))
 
 
-async def _serve_cloud(request: Request, path: str, body: dict, rec, cands: list[dict], why: str, fail, aborted):
-    """Send the request to the cloud providers in order; the first that answers (not 429/5xx) is relayed."""
+# answers that say "this provider won't serve you" (no plan, bad key, unknown model, rate limit): the next one is asked
+PASS_ON = {401, 402, 403, 404, 408, 429}
+
+
+async def _try_cloud(request: Request, path: str, body: dict, rec, cands: list[dict], why: str, fail, aborted,
+                     errors: list[str], more: bool = False):
+    """Send the request to the cloud providers in order; the first that answers is relayed. Returns None when none
+    did. With `more` (something else can still serve the request) the last provider's refusal is not passed on."""
     if rec.audio is None:                      # a cloud API takes no input_audio: transcribe it first
         t = audio.transcriber_for(path, body, cloud.PREFIX + cands[0]["slug"])
         if t:
@@ -664,30 +764,63 @@ async def _serve_cloud(request: Request, path: str, body: dict, rec, cands: list
                 return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
             except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
                 return fail(502, f"audio transcription by {t['slug']} failed: {e}")
-    errors = []
     for i, p in enumerate(cands):
-        url, headers, b = cloud.prepare(p, path, body, request.headers)
+        last = not more and i == len(cands) - 1
         rec.profile, rec.state = cloud.PREFIX + p["slug"], "generating"
         rec.route = f"cloud ({p['model']}): {why}"
-        SUP.note(f"request {rec.id}: {why}; served by cloud {p['name']} ({p['model']})")
+        SUP.note(f"request {rec.id}: {why}; asking cloud {p['name']} ({p['model']})")
         try:
-            req = CLIENT.build_request("POST", url, json=b, headers=headers)
-            upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
+            if p["kind"] == claude_cli.KIND:
+                upstream = await _or_abort(rec, claude_cli.ask(p, path, body))
+            else:
+                url, headers, b = cloud.prepare(p, path, body, request.headers)
+                req = CLIENT.build_request("POST", url, json=b, headers=headers)
+                upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
         except Aborted:
             return aborted()
+        except claude_cli.CliError as e:
+            errors.append(f"{p['slug']} ({p['model']}): {e}")
+            continue
         except httpx.HTTPError as e:
             errors.append(f"{p['slug']}: no answer ({type(e).__name__})")
             continue
-        if (upstream.status_code == 429 or upstream.status_code >= 500) and i < len(cands) - 1:
+        if (upstream.status_code in PASS_ON or upstream.status_code >= 500) and not last:
             errors.append(f"{p['slug']}: HTTP {upstream.status_code}")
             await upstream.aclose()
             continue
+        usage.record(p["slug"], p["kind"], p["model"], p.get("tier", ""))
         rec.http_status = upstream.status_code
         rec.upstream_at = time.time()
         if upstream.status_code >= 400:
             log.info("cloud %s answered %s for %s", p["slug"], upstream.status_code, rec.id)
         return _relay(rec, upstream, path, f"cloud {p['slug']}")
-    return fail(502, "the cloud fallback failed: " + "; ".join(errors))
+    return None
+
+
+async def _serve_cloud(request: Request, path: str, body: dict, rec, cands: list[dict], why: str, fail, aborted):
+    """The cloud is the last thing to try: answer from it, or fail."""
+    errors: list[str] = []
+    r = await _try_cloud(request, path, body, rec, cands, why, fail, aborted, errors)
+    return r if r is not None else fail(502, "the cloud failed: " + "; ".join(errors))
+
+
+_CONTEXT_FULL = re.compile(r"context (size|length|window)|exceeds? the (available )?context|too many tokens|"
+                           r"maximum context|prompt is too long|n_ctx", re.I)
+_KV_ROOM = "asking again continues it"     # the engine's promise: a full KV pool keeps the conversation, a re-ask continues it
+
+
+def _error_text(raw: bytes) -> str:
+    """The engine's error message in an answer body ({"error": ...}), "" when the body carries none."""
+    try:
+        body = json.loads(raw)
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    e = body.get("error")
+    if isinstance(e, dict):
+        e = e.get("message") or ""
+    return str(e or "")
 
 
 @app.post("/v1/{path:path}")
@@ -700,9 +833,26 @@ async def v1_proxy(path: str, request: Request):
         return err(400, "body must be JSON")
     if not isinstance(body, dict):
         return err(400, "body must be a JSON object")
-    name = (body.get("model") or "").strip()
+    name = str(body.get("model") or "").strip()
     rec = MON.begin(path, body, name or profiles.CURRENT)
+    watch = asyncio.create_task(_watch_gone(request, rec))
+    try:
+        return await _answer(path, request, body, name, rec)
+    finally:
+        watch.cancel()                         # the response listens for the hang-up itself from here on
+        await asyncio.gather(watch, return_exceptions=True)
 
+
+async def _watch_gone(request: Request, rec) -> None:
+    """A caller that hangs up while its request waits (for the GPU, a load, a whole answer) ends the request: no model
+    is loaded and nothing is generated for nobody."""
+    while not await request.is_disconnected():
+        await asyncio.sleep(1)
+    rec.gone = True
+    rec.abort_event.set()
+
+
+async def _answer(path: str, request: Request, body: dict, name: str, rec):
     def fail(status: int, msg: str, headers: dict | None = None) -> JSONResponse:
         rec.http_status = status
         rec.finish("error", msg)
@@ -710,6 +860,9 @@ async def v1_proxy(path: str, request: Request):
 
     def aborted() -> JSONResponse:
         rec.http_status = ABORT_STATUS
+        if rec.gone:
+            rec.finish("disconnected")
+            return JSONResponse({"error": "the caller hung up"}, status_code=ABORT_STATUS)
         rec.finish("aborted", _abort_message(rec))
         log.info("request %s aborted from the page", rec.id)
         return JSONResponse(_abort_error(rec), status_code=ABORT_STATUS, headers=ABORT_HEADERS)
@@ -718,21 +871,62 @@ async def v1_proxy(path: str, request: Request):
         return await _serve_cloud(request, path, body, rec, cands, why, fail, aborted)
 
     if cloud.is_cloud_name(name):              # the caller asked for the cloud itself
-        cands = cloud.usable(path, name)
+        cands = cloud.usable(path, name, body)
         if not cands:
-            return fail(404, f"no usable cloud provider for '{name}' on /v1/{path}: set one up on the :8600 page")
+            return fail(404, f"no usable cloud provider for '{name}' on /v1/{path}: set one up on the :8600 page. "
+                             f"(Claude through the subscription can't take tools or a response_format, and answers "
+                             f"plain \"cloud\" only if it may stand in for local models.)")
         return await to_cloud("asked for by name", cands)
     pol = cloud.policy()
 
     def cloud_on_error() -> list[dict]:
-        return cloud.usable(path) if pol["on_error"] else []
+        return cloud.usable(path, body=body) if pol["on_error"] else []
 
     def local_cloud() -> list[dict]:
         """on_gpu_busy "local": the cloud stands in when the local GPU model can't have the GPU at all (no CPU
         fallback), whether that shows before the load (GPU held elsewhere) or as Busy/timeout during it."""
-        return cloud.usable(path) if pol["on_gpu_busy"] == "local" else []
+        return cloud.usable(path, body=body, busy=True) if pol["on_gpu_busy"] == "local" else []
 
-    if name in ("", profiles.CURRENT):
+    async def hear(slug: str):
+        """Audio for a model that cannot hear: transcribe it on the CPU. Returns a response if that ended the request."""
+        t = audio.transcriber_for(path, body, slug)
+        if not t:
+            return None
+        state, rec.state = rec.state, "transcribing"
+        try:
+            rec.audio = await _or_abort(rec, audio.transcribe(body, t, SUP, CLIENT), cancel=False)
+        except Aborted:
+            return aborted()
+        except Busy as e:
+            return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
+        except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
+            return fail(502, f"audio transcription by {t['slug']} failed: {e}")
+        rec.state = state
+        a = rec.audio
+        SUP.note(f"{a['clips']} audio clip(s) for {slug} transcribed by {t['slug']} ({a['cached']} cached, {a['seconds']} s)")
+        return None
+
+    if profiles.is_smart(name):                # the only way into the router: a model named directly is used as named
+        if (r := await hear(profiles.SMART)) is not None:
+            return r
+        try:
+            d = await _or_abort(rec, router.decide(path, body, request.headers.get(router.HEADER, ""), SUP, CLIENT))
+        except Aborted:
+            return aborted()
+        label = f"{profiles.SMART}: {d['tier'] + ', ' if d['tier'] else ''}{d['why']}"
+        errors = list(d["skipped"])
+        local = d["local"] or SUP.current_slug()
+        p = profiles.get(local) if local else None
+        if d["cloud"]:
+            r = await _try_cloud(request, path, body, rec, d["cloud"], label, fail, aborted, errors, more=bool(p))
+            if r is not None:
+                return r
+        if not p:
+            return fail(503, f"{label}; no local model to use" + (f" ({'; '.join(errors)})" if errors else ""))
+        rec.route = f"{label} → {p['slug']}" + (f" ({'; '.join(errors)})" if errors else "")
+        rec.state = "queued"
+        SUP.note(f"request {rec.id}: {rec.route}")
+    elif name in ("", profiles.CURRENT):
         slug = SUP.current_slug()
         p = profiles.get(slug) if slug else None
         if not p:
@@ -745,25 +939,25 @@ async def v1_proxy(path: str, request: Request):
     if SUP.status(p["slug"]) != "running":
         rec.state = "loading"
     t0 = time.time()
-    # ComfyUI comes first: the GPU LLM yields to media and renders. When the card is taken and this
-    # model is not loaded, serve the request from the configured fallback (a CPU profile needs no GPU
-    # claim) instead of waiting the render out — the agent keeps answering.
+    gone = rec.abort_event.is_set
+    # ComfyUI comes first: the GPU LLM yields to media and renders, and to a ComfyUI that is next in line. The request
+    # then waits its turn, unless the settings send it to the cloud or a CPU fallback profile instead.
     proc = None
+    route = rec.route
     local_gpu = pol["on_gpu_busy"] == "local"       # stay on the GPU; the cloud only when it can't have it
-    if local_gpu:
-        rec.state = "queued"                        # the monitor's "waiting on the GPU" colour
-    # a coexist profile shares the card with ComfyUI: a ComfyUI job is not its turn to wait for
-    busy_now = SUP.status(p["slug"]) != "running" and (system.render_busy()
-                                                        or (None if p.get("coexist") else await SUP.comfy_busy()))
+    busy_now = await SUP.gpu_wait(p)
+    if busy_now:
+        rec.state = "loading"
+        rec.route = "; ".join(x for x in (route, f"waiting: {busy_now}") if x)
     if pol["on_gpu_busy"] == "first" and busy_now:
-        if busy_cands := cloud.usable(path):
+        if busy_cands := cloud.usable(path, body=body, busy=True):
             return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
     if busy_now and not local_gpu:                 # "off" and "last": a CPU fallback first, not a cloud
         fb = SETTINGS.get("model_fallbacks", {}).get(p["slug"])
         fp = profiles.get(fb) if fb else None
         if fp:
             try:
-                proc = await _or_abort(rec, SUP.ensure(fp["slug"]), cancel=False)
+                proc = await _or_abort(rec, SUP.ensure(fp["slug"], gone), cancel=False)
                 SUP.note(f"{p['slug']} could not take the GPU; served by fallback {fp['slug']}")
                 p, rec.profile = fp, fp["slug"]
             except Aborted:
@@ -772,29 +966,14 @@ async def v1_proxy(path: str, request: Request):
                 log.info("fallback %s failed: %s", fp["slug"], e)
                 proc = None
         if proc is None and pol["on_gpu_busy"] == "last":
-            if busy_cands := cloud.usable(path):     # no CPU fallback could serve it
+            if busy_cands := cloud.usable(path, body=body, busy=True):     # no CPU fallback could serve it
                 return await to_cloud(f"{p['slug']} could not take the GPU", busy_cands)
     # audio for a model that cannot hear: transcribe it on the CPU first, before the model is loaded or used
-    t = audio.transcriber_for(path, body, p["slug"])
-    if t:
-        state, rec.state = rec.state, "transcribing"
-        try:
-            rec.audio = await _or_abort(rec, audio.transcribe(body, t, SUP, CLIENT), cancel=False)
-        except Aborted:
-            return aborted()
-        except Busy as e:
-            return fail(503, f"audio transcriber busy: {e}; try again later", {"Retry-After": "60"})
-        except (audio.AudioError, ValueError, RuntimeError, asyncio.TimeoutError) as e:
-            return fail(502, f"audio transcription by {t['slug']} failed: {e}")
-        rec.state = state
-        a = rec.audio
-        SUP.note(f"{a['clips']} audio clip(s) for {p['slug']} transcribed by {t['slug']} "
-                 f"({a['cached']} cached, {a['seconds']} s)")
+    if (r := await hear(p["slug"])) is not None:
+        return r
     if proc is None:
-        if local_gpu:
-            rec.state = "loading"                   # say what it is doing while ensure waits out the GPU
         try:
-            proc = await _or_abort(rec, SUP.ensure(p["slug"]), cancel=False)
+            proc = await _or_abort(rec, SUP.ensure(p["slug"], gone), cancel=False)
         except Aborted:
             return aborted()
         except Busy as e:
@@ -805,6 +984,7 @@ async def v1_proxy(path: str, request: Request):
             if c := (local_cloud() or cloud_on_error()):
                 return await to_cloud(f"{p['slug']} could not start ({e})", c)
             return fail(500, f"could not start {p['slug']}: {e}")
+    rec.route = route
     rec.load_s = round(time.time() - t0, 2) if rec.state == "loading" else None
     rec.state = "generating"
     body["model"] = p["slug"]
@@ -812,34 +992,69 @@ async def v1_proxy(path: str, request: Request):
     url = f"http://127.0.0.1:{proc.port}/v1/{path}"
     proc.active += 1
     proc.last_used = time.time()
-    try:
-        req = CLIENT.build_request("POST", url, json=body, headers=headers)
-        # a JSON (non-streamed) answer arrives whole at the end: until then, an abort closes the connection,
-        # which makes the engine stop generating
-        upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
-    except Aborted:
-        proc.active -= 1
-        return aborted()
-    except httpx.HTTPError as e:
-        proc.active -= 1
-        if c := cloud_on_error():
-            return await to_cloud(f"{p['slug']} did not answer ({type(e).__name__})", c)
-        return fail(502, f"{p['slug']} did not answer: {e}")
-    if upstream.status_code >= 500 and (c := cloud_on_error()):
-        await upstream.aclose()
-        proc.active -= 1
-        return await to_cloud(f"{p['slug']} answered HTTP {upstream.status_code}", c)
-    rec.http_status = upstream.status_code
-    rec.upstream_at = time.time()
+    room_wait = float(SETTINGS.get("kv_room_wait_s", 3.0))
+    room_tries = int(SETTINGS.get("kv_room_max_wait_s", 90.0) // room_wait) if room_wait > 0 else 0
+    room_i = 0
+    while True:
+        try:
+            req = CLIENT.build_request("POST", url, json=body, headers=headers)
+            # a JSON (non-streamed) answer arrives whole at the end: until then, an abort closes the connection,
+            # which makes the engine stop generating
+            upstream = await _or_abort(rec, CLIENT.send(req, stream=True))
+        except Aborted:
+            proc.active -= 1
+            return aborted()
+        except httpx.HTTPError as e:
+            proc.active -= 1
+            if c := cloud_on_error():
+                return await to_cloud(f"{p['slug']} did not answer ({type(e).__name__})", c)
+            return fail(502, f"{p['slug']} did not answer: {e}")
+        # A full KV pool is not a failed request: the engine keeps the conversation, so asking again
+        # continues it once the running requests end and the pool has room. Read the small answers (an
+        # error, or a whole JSON reply) to tell that from a real failure; a stream keeps streaming —
+        # its client sees the error event and re-asks.
+        if upstream.status_code >= 400 or not rec.stream:
+            try:
+                raw = await _or_abort(rec, upstream.aread(), cancel=False)
+            except Aborted:
+                proc.active -= 1
+                await upstream.aclose()
+                return aborted()
+            await upstream.aclose()
+            msg = _error_text(raw)
+            if _KV_ROOM in msg and room_i < room_tries:
+                room_i += 1
+                rec.route = f"{p['slug']}: no KV room; asking again ({room_i}/{room_tries})"
+                SUP.note(f"request {rec.id}: {p['slug']} had no KV room; asking again ({room_i}/{room_tries})")
+                try:
+                    await _or_abort(rec, asyncio.sleep(room_wait), cancel=False)
+                except Aborted:
+                    proc.active -= 1
+                    return aborted()
+                continue
+            proc.active -= 1
+            rec.http_status = upstream.status_code
+            rec.upstream_at = time.time()
+            if upstream.status_code >= 500 and (c := cloud_on_error()):
+                return await to_cloud(f"{p['slug']} answered HTTP {upstream.status_code}", c)
+            if (upstream.status_code == 400 and _CONTEXT_FULL.search(msg or raw.decode("utf-8", "replace")[:2000])
+                    and (c := cloud_on_error())):
+                return await to_cloud(f"{p['slug']}: the request does not fit its context", c)
+            MON.feed(rec, raw)
+            rec.finish("completed")
+            return Response(content=raw, status_code=upstream.status_code,
+                            media_type=upstream.headers.get("content-type"))
+        rec.http_status = upstream.status_code
+        rec.upstream_at = time.time()
 
-    def chunk():
-        proc.last_used = time.time()
+        def chunk():
+            proc.last_used = time.time()
 
-    def end():
-        proc.active -= 1
-        proc.last_used = time.time()
+        def end():
+            proc.active -= 1
+            proc.last_used = time.time()
 
-    return _relay(rec, upstream, path, p["slug"], chunk, end)
+        return _relay(rec, upstream, path, p["slug"], chunk, end)
 
 
 def run() -> None:

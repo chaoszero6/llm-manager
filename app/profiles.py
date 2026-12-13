@@ -24,6 +24,17 @@ def all() -> list[dict]:
 
 
 CURRENT = "current"   # model name meaning "whichever model is loaded"
+SMART = "smart-llm"   # model name meaning "let the router pick the model" (app/router.py)
+
+
+def is_smart(name: str) -> bool:
+    """"smart-llm", also written "smart llm", "Smart LLM" or "smart_llm"."""
+    return re.sub(r"[\s_-]+", "-", (name or "").strip().lower()) == SMART
+
+
+def shares_card(p: dict | None) -> bool:
+    """Runs beside ComfyUI instead of taking turns with it: a coexist profile, unless strict turns are on."""
+    return bool((p or {}).get("coexist")) and not SETTINGS.get("gpu_strict_turns", True)
 
 
 def get(slug: str) -> dict | None:
@@ -80,6 +91,8 @@ def validate(p: dict, existing_slug: str | None = None) -> dict:
     aliases = [a.strip() for a in (p.get("aliases") or []) if a.strip()]
     if CURRENT in ({slug} | set(aliases)):
         raise ValueError(f'"{CURRENT}" is reserved: agents use it for whichever model is loaded')
+    if any(is_smart(n) for n in {slug} | set(aliases)):
+        raise ValueError(f'"{SMART}" is reserved: it lets the router pick the model')
     for other in all():
         if other["slug"] == (existing_slug or slug):
             continue

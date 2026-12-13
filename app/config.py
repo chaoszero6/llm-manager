@@ -34,9 +34,22 @@ DEFAULT_SETTINGS = {
     # affiliate renders: a process whose command line matches this regex
     "render_process_regex": r"render[^ ]*\.sh --env",
     "render_wait_s": 600,
+    # ---- turns on the card (the page's "GPU turns") ----
+    # an LLM and ComfyUI are never on the card together, whatever a profile's "coexist" says
+    "gpu_strict_turns": True,
+    # an LLM request waits this long for ComfyUI's jobs (or a media job holding its lock) to end, then gets a 503
+    "comfyui_wait_s": 3600,
+    # ComfyUI waits this long for running LLM answers to end, then its caller gets a 409 (it keeps its place in
+    # line for COMFY_TICKET_GRACE_S after that). Below the timeouts of the callers (400 s, 900 s)
+    "comfyui_llm_wait_s": 300,
     # when a GPU model cannot take the card (a media job or render holds it), serve these profiles
-    # instead: a CPU profile needs no GPU claim, so agents keep answering while ComfyUI renders
-    "model_fallbacks": {"qwen4-ou-basalt-1m": "lfm3-vl-q8_0-cpu"},
+    # instead: {gpu profile: CPU profile}. A CPU profile needs no GPU claim, so agents keep answering
+    "model_fallbacks": {},
+    # an engine whose KV pool is full answers "the KV pool had no room ... asking again continues it":
+    # the conversation is kept, so re-ask the same engine after this long (the running requests end and
+    # the pool gets room); only fall back (CPU profile, then cloud) after this many seconds of re-asking
+    "kv_room_wait_s": 3.0,
+    "kv_room_max_wait_s": 90.0,
     # speech to text on the CPU, for /v1/audio/transcriptions and for audio in a chat request to a model that
     # cannot hear: "whisper" (below), the slug of a CPU profile that takes audio, or "" (off). Profiles listed in
     # audio_native_profiles get the audio as it is

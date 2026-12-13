@@ -46,6 +46,7 @@ class Record:
         self.audio: dict | None = None             # audio clips transcribed for a model that cannot hear
         self.abort_event = asyncio.Event()         # set from the page: the request is rejected (see abort())
         self.abort_reason = ""
+        self.gone = False                          # the caller hung up while waiting (abort_event is set then too)
         self._out: list[str] = []
         self._reason: list[str] = []
         self._tools: list[str] = []
@@ -176,8 +177,8 @@ class Record:
             self._parse_body()
         if error:
             self.error = error
-        if state == "aborted":
-            self.state = "aborted"
+        if state == "aborted" or self.gone:
+            self.state = state
             return
         if self.http_status and self.http_status >= 400 and not self.error:
             self.error = bytes(self._raw[:2000]).decode(errors="replace") or f"HTTP {self.http_status}"

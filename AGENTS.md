@@ -4,8 +4,9 @@ llm-manager (`llm-manager.service`, `http://127.0.0.1:8600`, LAN `http://192.168
 machine. It runs local LLMs on demand and is the only thing that should start or stop ComfyUI
 (`comfyui.service`, `http://127.0.0.1:8188`) or the GPU LLM services. **An LLM and ComfyUI do not fit on the card
 together.** They take turns, and the manager decides whose turn it is.
-The exception: a profile with `"coexist": true` holds a VRAM reserve for ComfyUI and runs beside it —
-`qwen4-ou-basalt-500k` (see "Coexist profiles" below).
+**ComfyUI goes first when both want the card** (see "Turns" below).
+Profiles with `"coexist": true` could run beside ComfyUI, but **strict turns** (`gpu_strict_turns`, on by default)
+overrides that: every GPU LLM takes turns (see "Coexist profiles" below).
 
 If you use a local LLM, ComfyUI, or both, read "Handing the GPU over" below before writing any code that touches
 either.
@@ -27,7 +28,8 @@ either.
 | Agent API (OpenAI and Anthropic compatible) | `/v1/models`, `POST /v1/chat/completions`, `POST /v1/messages`, … | `Authorization: Bearer <key>` or `x-api-key: <key>`; the key is in `/etc/llm-manager/api-key` (root only) |
 | Management API | `/api/...` | none |
 
-`model` in a `/v1` request is a profile slug, an alias, or `current` (the loaded model, else the last one used).
+`model` in a `/v1` request is a profile slug, an alias, `current` (the loaded model, else the last one used),
+`cloud:<name>` (a cloud provider), or `smart-llm` (the router picks the model, see "Smart LLM" below).
 `GET /v1/models` lists them with their status. Profiles are in `/etc/llm-manager/profiles/`.
 
 ### Audio input
@@ -59,6 +61,20 @@ curl -s http://127.0.0.1:8600/v1/audio/transcriptions -H "Authorization: Bearer 
 
 ## Handing the GPU over
 
+### Turns
+
+| Situation | What happens |
+|---|---|
+| ComfyUI has a job, an LLM request arrives | the request waits for the queue to empty, stops ComfyUI, loads the model, answers |
+| ComfyUI is idle, an LLM request arrives | ComfyUI is stopped at once, the model loads and answers |
+| The LLM is answering, ComfyUI is asked for | ComfyUI waits for the running answers; new GPU LLM requests queue behind it |
+| Both are waiting | ComfyUI goes first |
+| Both are idle | nothing changes: whatever is loaded stays loaded |
+
+Settings, on the page under **GPU turns** (`GET`/`PUT /api/gpu-turns`): `gpu_strict_turns`; `comfyui_wait_s` (3600, how
+long an LLM request waits for ComfyUI or a media job); `comfyui_llm_wait_s` (300, how long ComfyUI waits for LLM
+answers). A caller that hangs up while it waits ends its request: nothing is loaded for it.
+
 ### To an LLM (automatic)
 
 Send the `/v1` request. If the model is not loaded, the manager loads it first:
@@ -66,22 +82,22 @@ Send the `/v1` request. If the model is not loaded, the manager loads it first:
 1. **If the GPU is busy, the request waits.** Busy means ComfyUI has a job running or queued (or was started
    through the manager less than 2 minutes ago and has not run its first job yet), a film or affiliate render is
    running, a media job holds its lock (see "Lock files" below), or another GPU model is loading for, or answering,
-   another request. A model is never taken from a request that is using it. A **coexist** profile does not wait
-   for ComfyUI: it loads and answers beside a ComfyUI job (a render still blocks it). The manager checks again every 10 s
-   for up to 600 s (`render_wait_s`), then answers **503 with `Retry-After: 60`**.
+   another request. A model is never taken from a request that is using it. A ComfyUI start that is waiting for its
+   turn also counts, even when the model is loaded. The manager checks again every 2 s, for up to an hour for
+   ComfyUI and media jobs (`comfyui_wait_s`) and 600 s for the rest (`render_wait_s`), then answers **503 with
+   `Retry-After: 60`**.
    - **Fallback:** if the model has an entry in `model_fallbacks` (in `/etc/llm-manager/settings.json`), the
-     request goes straight to that CPU model instead of waiting. Today `qwen4-ou-basalt-1m` falls back to
-     `lfm3-vl-q8_0-cpu`. The reply then comes from the smaller model.
+     request goes straight to that CPU model instead of waiting. The reply then comes from the smaller model. Today
+     there are no entries: requests wait.
    - **Cloud fallback:** if one is set up (see "Cloud fallback" below), the request may go to a cloud LLM
      instead, before or after the CPU fallback.
 2. **If the GPU is free, it is cleared.** An idle ComfyUI (`comfyui.service`, `comfyui-shared.service`), any other
    GPU model and the old GPU LLM services are stopped. The manager waits for VRAM to drop, then loads the model.
-   A load can take minutes. A coexist profile is the exception: ComfyUI stays, and the model loads in the VRAM it
-   reserved for it.
+   A load can take minutes.
 
-**So:** set long client timeouts (15 min or more), and treat 503 as "try again later", not as an error. A 503 also
+**So:** set long client timeouts (an hour if you want to wait out a long ComfyUI job), and treat 503 as "try again later", not as an error. A 503 also
 comes back if the model was stopped while loading because the card was handed to ComfyUI.
-A model that is already loaded answers at once, even during a render.
+A model that is already loaded answers at once, even during a render, unless ComfyUI is next in line.
 
 ## Cloud fallback
 
@@ -89,18 +105,28 @@ A cloud LLM can answer when the local model can't. Set it up on the :8600 page, 
 (`GET`/`PUT /api/cloud`). It is stored in `/etc/llm-manager/cloud.json` (root only, mode 0600, it holds the API
 keys). The page and the API never return a key.
 
-- **Providers** are tried in the order on the page:
+- **Providers** are tried in the order on the page (while the GPU is busy, `busy_provider` first if it is set):
+  - **Claude subscription** (`kind: claude-code`, no key): runs `claude -p` with this machine's own Claude Code
+    sign-in (`app/claude_cli.py`). It serves both endpoints, streamed or whole, with text and images. It **can't take
+    `tools` or a `response_format`**, and ignores sampling settings and `stop`. It counts towards the same plan limits
+    as the owner's own Claude Code sessions. Anthropic allows it for the owner's own use, **not for answering other
+    people's requests**: don't point an app with other users at it.
   - **Claude API** (`kind: anthropic`, an Anthropic key). It serves `/v1/messages` as it is, and
     `/v1/chat/completions` through Anthropic's OpenAI-compatibility endpoint.
   - **OpenAI-compatible** (`kind: openai`: OpenAI, OpenRouter, DeepSeek, opencode, …). It serves
     `/v1/chat/completions` only. Its base URL is the part before `/chat/completions`.
   - **Extra headers** go to the provider with every request. opencode go refuses requests that lack
     `x-opencode-session: <name>`.
+  - **Minimum output tokens** (`min_tokens`, 0 = off): a smaller `max_tokens` / `max_completion_tokens` is raised
+    to it. A reasoning model (opencode go's `subq-savant-1.4-free`) thinks before it answers, so a budget sized for
+    a local model (64 for the Test button) would come back empty. opencode is set to 4096.
 
-  A provider that fails before it answers (no connection, 429 or 5xx) passes the request to the next one.
+  A provider that fails before it answers (no connection, 401-404, 429 or 5xx) passes the request to the next one.
+- **`fallback`** per provider ("May stand in for local models"): only such a provider gets a request that named a local
+  model, or plain `"cloud"`. It is **off for Claude**: Claude answers only `cloud:claude` and what `smart-llm` sends it.
 - **When it is used:**
   - *GPU taken and the model not loaded* (`on_gpu_busy`):
-    - `off`: never; the CPU fallback is used, or the request waits;
+    - `off` (today): never; the CPU fallback is used, or the request waits;
     - `first`: the cloud at once, before the CPU fallback;
     - `local`: the local GPU model keeps its turn — the request waits a render or ComfyUI job out and loads the
       local model as usual. The cloud answers only when the local model cannot have the card at all: GPU memory
@@ -108,7 +134,8 @@ keys). The page and the API never return a key.
       **No CPU fallback is used in this mode**, whatever `model_fallbacks` says;
     - `last`: the CPU fallback first; the cloud only when there is none, instead of waiting.
   - *Local failure* (`on_error`): the model can't start, the wait for the GPU runs out (instead of the 503), or
-    the engine fails before answering (no connection or a 5xx).
+    the engine fails before answering (no connection or a 5xx), or it answers 400 because the request does not fit
+    its context (a small-context model hands a long request on).
   - *By name*: `model: "cloud"` (the first usable provider) or `"cloud:<name>"`. `GET /v1/models` lists them
     with `status: "cloud"`.
 - **What changes in the request:**
@@ -123,9 +150,35 @@ keys). The page and the API never return a key.
       dropped.
 - **Watch for it:** the cloud's answer may differ in style and cost money, and the prompt leaves this machine.
   `/monitor` shows the request with profile `cloud:<name>` and a route line ("cloud (model): why"). The
-  activity log on the page says "served by cloud …".
+  activity log on the page says "asking cloud …".
 - **Errors:** a cloud error (bad key, no credit, 400) reaches the caller with the provider's status and body.
   The page's **Test** button sends a tiny real request ("Reply with OK") to check the URL, key and model.
+
+## Smart LLM (the router)
+
+Ask for the model **`smart-llm`** and the manager picks the model by what is asked (`app/router.py`). It is the only way
+in: **a request that names any other model is never routed.** Everything is set on the page under **Smart LLM**
+(`GET`/`PUT /api/router`, stored in `/etc/llm-manager/router.json`) and applies to the next request. While smart routing
+is off, `smart-llm` is the local model.
+
+| Tier | For | Default |
+|---|---|---|
+| `basic` | short answers, extraction, simple rewriting | local `qwen4-ou-basalt-1m` |
+| `creative-light` | captions, titles, short copy | Claude Haiku |
+| `medium` | ordinary code, analysis, comparison | Claude Haiku |
+| `hard` | hard reasoning, design, large code tasks | Claude Sonnet |
+| `creative` | scenes, dialogue, a style | Claude Sonnet |
+| `creative-major` | story, screenplay, direction, shot lists | Claude Opus, 10 per 5 hours |
+
+- **The tier** comes from the header `x-llm-route: <tier>` if the caller sends it; else the loaded local model sorts the
+  request if it is idle (0.1 s; nothing is loaded for this); else keywords and length decide. Within an hour a
+  conversation (same system prompt and first message) moves up to a higher tier, but not back down.
+- **When the model can't be used**, the next one down answers: Opus, Sonnet, Haiku, then the local model, which waits its
+  turn for the GPU. Reasons: the route is off or over its cap, the Claude plan's limit (or the share of it set on the
+  page) is reached, or the request has `tools` or a `response_format`. So **an agent with tools always gets the local
+  model**, unless a route goes to a provider that takes tools.
+- `POST /api/router/test {"text": ...}` says where a prompt would go without sending it. `/monitor` shows the decision in
+  the request's route line. `/var/lib/llm-manager/router_usage.json` holds the counts (no text).
 
 ## Aborting a request
 
@@ -152,16 +205,19 @@ and fails or crawls. Before using ComfyUI:
 curl -s -X POST 'http://127.0.0.1:8600/api/comfyui/start?force=true&wait=true'
 ```
 
-- This drains in-flight LLM requests (up to 120 s), stops the GPU model, starts `comfyui.service` if it is down, and
-  returns once ComfyUI's API answers. It works the same when ComfyUI is already running.
-- **200:** go ahead. **409:** another film or affiliate render holds the GPU; try later. A render that holds its
+- This waits for running LLM answers to end (up to `comfyui_llm_wait_s`, 300 s), stops the GPU model, starts
+  `comfyui.service` if it is down, and returns once ComfyUI's API answers. It works the same when ComfyUI is already
+  running. Set a client timeout above 300 s plus ComfyUI's start.
+- **200:** go ahead. **409:** another film or affiliate render holds the GPU, or the LLM is still answering; try again
+  (after the second you keep your place ahead of new LLM requests for 60 s). A render that holds its
   own lock may call this for itself: the manager sees that the caller (or a parent process) has the locked file
   open, and lets it through. **504:** ComfyUI did not come up
   in time (`comfyui_start_timeout_s`); see `journalctl -u comfyui`.
 - Without `force=true` it returns 409 if an LLM is loaded, instead of stopping it.
-- **A coexist model stays:** if the loaded model has `"coexist": true`, the start leaves it on the card — it holds
+- **A coexist model stays** (only with strict turns off): if the loaded model has `"coexist": true`, the start leaves it on the card — it holds
   a VRAM reserve for ComfyUI — and answers 200: both stay online. Only the other models are stopped.
-- To free the card without starting ComfyUI, use `POST /api/gpu/yield` (returns `{"stopped": [...]}`).
+- To free the card without starting ComfyUI, use `POST /api/gpu/yield` (returns `{"stopped": [...]}`). It gives running
+  answers 120 s to end.
 
 **Keep the GPU between jobs.** After a start through the manager, ComfyUI is held until its first job (at most
 `comfyui_start_hold_s`, 120 s). After that, an LLM request waits only while ComfyUI *has a job*: in the gap between
@@ -174,6 +230,9 @@ ComfyUI. ComfyUI unloads its own models after `comfyui_idle_free_min` idle minut
 do that now: `POST /api/comfyui/free` (409 while it has a job).
 
 ### Coexist profiles (`"coexist": true`)
+
+**Off today:** strict turns (page, **GPU turns**) overrides `coexist`, and these profiles take turns like the rest. What
+follows applies only with strict turns off.
 
 A coexist profile shares the card with ComfyUI instead of taking turns with it. `qwen4-ou-basalt-500k` is the
 first: Qwen4-35B-A3B OpenUncensored (Basalt NVFP4), 512000-token context, `--vram-reserve-mib 16384` — 16 GiB of
@@ -238,16 +297,23 @@ Ask the owner before adding a file to these settings. They are read when the man
 
 - `render`: why the GPU is busy, or `null`.
 - `comfyui_status`: per unit, with `status` = `running` (its API answers), `starting`, `failed` or `stopped`.
+- `comfyui_next`: ComfyUI is waiting for LLM answers to end and goes next, or `null`.
 - `comfyui_vram`: VRAM in use, `busy`, and `idle_s`.
 - `running`: loaded models, with `active_requests`.
-- `events`: the last 30 actions, such as "GPU needed by …", "served by fallback …", "served by cloud …", "aborted
+- `events`: the last 30 actions, such as "GPU needed by …", "served by fallback …", "asking cloud …", "aborted
   from the page" or "ComfyUI VRAM freed".
 
 `GET /api/comfyui/status` gives the ComfyUI part only. The page on :8600 shows the same, and `/monitor` shows
 requests live.
 
+## Tests
+
+`.venv/bin/python -m unittest tests.test_manager` (2 minutes) runs a throwaway manager with fake engine, ComfyUI, cloud,
+`claude` and `systemctl`. It touches nothing real.
+
 ## Known limits
 
+- A prompt posted straight to :8188 takes no place in line; it counts once it is in ComfyUI's queue.
 - `/api/comfyui/start` starts `comfyui.service` only. `comfyui-shared.service` is stopped by LLM loads but never
   started by the manager.
 - `/api/comfyui/start` stops only manager-run models, not the old GPU LLM services in `gpu_conflict_units` (such

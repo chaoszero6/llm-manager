@@ -33,7 +33,8 @@ function renderStatus(s) {
   const btn = $("#comfyBtn");
   btn.textContent = { running: "ComfyUI: running · Stop", starting: "ComfyUI: starting… · Stop", stopping: "ComfyUI: stopping…",
                       failed: "ComfyUI: failed · Start" }[cs.status] || "ComfyUI: stopped · Start";
-  btn.disabled = cs.status === "stopping";
+  if (s.comfyui_next && !on) btn.textContent = "ComfyUI: next, waiting for the LLM…";
+  btn.disabled = cs.status === "stopping" || (!!s.comfyui_next && !on);
   btn.title = [cs.detail, cs.error].filter(Boolean).join(" — ");
   btn.className = "btn" + (cs.status === "starting" || cs.status === "stopping" ? " pending" : cs.status === "failed" ? " danger" : "");
   btn.dataset.on = on ? "1" : "";
@@ -345,7 +346,7 @@ function renderProfiles() {
     const busy = p.status === "starting" || p.status === "running" || p.status === "stopping";
     const phase = rt && rt.phase && (p.status === "starting" || p.status === "stopping") ? ` · ${esc(rt.phase)}` : "";
     const visionOn = !!(p.mmproj || (p.options && p.options.vision && p.options.vision !== "off"));
-    const extras = [visionOn ? "vision" : "", p.draft ? "MTP/draft" : "", p.coexist ? "shares card" : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
+    const extras = [visionOn ? "vision" : "", p.draft ? "MTP/draft" : "", p.coexist ? (p.shares_card ? "shares card" : "shares card: off (strict turns)") : ""].filter(Boolean).map((x) => `<span class="badge">${x}</span>`).join(" ");
     const info = rt && busy ? ` · up ${ago(rt.started_at)}${rt.restarts ? ` · ${rt.restarts} restarts` : ""}${rt.active_requests ? ` · ${rt.active_requests} active` : ""}` : "";
     return `<div class="row" data-slug="${esc(p.slug)}">
       <div class="row-main">
@@ -565,23 +566,27 @@ form.onsubmit = async (ev) => {
 const cloud = { cfg: null, editing: null };
 const HINTS = {
   anthropic: "Claude API: /v1/messages is passed on as it is; /v1/chat/completions goes through Anthropic's OpenAI-compatibility endpoint. Sampling settings (temperature, top_p, top_k) are left out: current Claude models refuse them.",
+  "claude-code": "Runs the claude program on this machine with your own Claude plan; no key. It counts towards the same limits as your own Claude Code sessions. Anthropic allows this for your own use, not for answering other people's requests. It can't take requests with an agent's tools or a response format.",
   openai: "Base URL is the part before /chat/completions, e.g. https://api.openai.com/v1. Serves /v1/chat/completions only: /v1/messages requests go to a Claude provider.",
 };
 async function loadCloud() { cloud.cfg = await api("GET", "/api/cloud"); renderCloud(); }
 function renderCloud() {
   const c = cloud.cfg; if (!c) return;
   $("#cloudBusy").value = c.on_gpu_busy; $("#cloudErr").checked = c.on_error;
-  $("#cloudLocalHint").hidden = c.on_gpu_busy !== "local";
+  cloudBusyUi();
+  $("#claudeModels").innerHTML = c.claude_models.map((m) => `<option value="${esc(m)}">`).join("");
   $("#cloudList").innerHTML = c.providers.map((p, i) => `<div class="row" data-i="${i}">
       <div class="row-main">
         <div class="row-title" title="${esc(p.base_url)}">${esc(p.name)}<div class="row-sub">${esc("cloud:" + p.slug)}${Object.keys(p.headers || {}).length ? " · + " + esc(Object.keys(p.headers).join(", ")) : ""}</div></div>
-        <span class="badge cloud">${p.kind === "anthropic" ? "Claude API" : "OpenAI-compatible"}</span>
+        <span class="badge cloud">${{ anthropic: "Claude API", "claude-code": "Claude subscription" }[p.kind] || "OpenAI-compatible"}</span>
         <span class="badge">${esc(p.model)}</span>
-        <span class="badge ${p.has_key ? "" : "failed"}">${p.has_key ? "key set" : "no key"}</span>
+        ${p.kind === "claude-code" ? (c.claude.installed ? "" : '<span class="badge failed">claude not installed</span>')
+          : `<span class="badge ${p.has_key ? "" : "failed"}">${p.has_key ? "key set" : "no key"}</span>`}
+        ${p.fallback ? '<span class="badge">stands in for local models</span>' : ""}
         <span class="badge ${p.enabled ? "running" : "cancelled"}">${p.enabled ? "enabled" : "off"}</span>
         <span class="muted" data-out></span>
         <span class="spacer"></span>
-        <button class="btn small" data-cact="test" ${p.has_key ? "" : "disabled"}>Test</button>
+        <button class="btn small" data-cact="test" ${p.has_key || p.kind === "claude-code" ? "" : "disabled"}>Test</button>
         ${i ? '<button class="btn small ghost" data-cact="up" title="Try this one earlier">↑</button>' : ""}
         <button class="btn small ghost" data-cact="edit">Edit</button>
         <button class="btn small ghost danger" data-cact="remove">Remove</button>
@@ -589,14 +594,24 @@ function renderCloud() {
     || '<div class="row muted">No cloud provider. “Add provider” sets one up: a Claude API key, or any OpenAI-compatible API.</div>';
 }
 const strip = (p) => ({ slug: p.slug, name: p.name, kind: p.kind, base_url: p.base_url, model: p.model, enabled: p.enabled,
-                         headers: p.headers || {} });
+                         headers: p.headers || {}, min_tokens: p.min_tokens || 0, fallback: !!p.fallback });
+function cloudBusyUi() {
+  const c = cloud.cfg, mode = $("#cloudBusy").value, sel = $("#cloudFirst");
+  const can = c.providers.filter((p) => p.fallback && p.enabled && (p.has_key || p.kind === "claude-code"));
+  sel.innerHTML = '<option value="">The first in the list</option>' + can.map((p) => `<option value="${esc(p.slug)}">${esc(p.name)}</option>`).join("");
+  sel.value = can.some((p) => p.slug === c.busy_provider) ? c.busy_provider : "";
+  $("#cloudFirstBox").hidden = mode === "off" || !can.length;
+  $("#cloudNone").hidden = mode === "off" || !!can.length;
+  $("#cloudLocalHint").hidden = mode !== "local";
+}
 const headerText = (h) => Object.entries(h || {}).map(([k, v]) => `${k}: ${v}`).join("\n");
 async function saveCloud(providers, extra = {}) {
   cloud.cfg = await api("PUT", "/api/cloud", { on_gpu_busy: $("#cloudBusy").value, on_error: $("#cloudErr").checked,
-                                               providers, ...extra });
+                                               busy_provider: $("#cloudFirst").value || cloud.cfg.busy_provider, providers, ...extra });
   renderCloud();
+  loadSmart().catch(() => {});
 }
-$("#cloudBusy").onchange = () => { $("#cloudLocalHint").hidden = $("#cloudBusy").value !== "local"; };
+$("#cloudFirst").onchange = () => saveCloud(cloud.cfg.providers.map(strip), { busy_provider: $("#cloudFirst").value }).catch((e) => alert(e.message));
 $("#cloudBusy").addEventListener("change", () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message)));
 $("#cloudErr").onchange = () => saveCloud(cloud.cfg.providers.map(strip)).catch((e) => alert(e.message));
 $("#cloudList").addEventListener("click", async (ev) => {
@@ -619,13 +634,16 @@ function cloudKind() {
   const k = cf.kind.value, d = cloud.cfg.defaults;
   cf.base_url.placeholder = d.base_url[k]; cf.model.placeholder = d.model[k] || "the provider's model name";
   $("#cloudHint").textContent = HINTS[k];
+  for (const el of cf.querySelectorAll("[data-key]")) el.hidden = k === "claude-code";
 }
 function openCloud(p) {
   cloud.editing = p ? p.slug : null;
   $("#cloudTitle").textContent = p ? `Edit ${p.name}` : "Add a cloud provider";
   cf.slug.value = p ? p.slug : ""; cf.slug.readOnly = !!p; cf.name.value = p ? p.name : ""; cf.kind.value = p ? p.kind : "anthropic";
   cf.model.value = p ? p.model : ""; cf.base_url.value = p ? p.base_url : ""; cf.enabled.checked = p ? p.enabled : true;
+  cf.fallback.checked = p ? !!p.fallback : false;
   cf.headers.value = p ? headerText(p.headers) : "";
+  cf.min_tokens.value = p && p.min_tokens ? p.min_tokens : "";
   cf.api_key.value = ""; cf.api_key.placeholder = p && p.has_key ? "stored: leave empty to keep it" : "paste the key";
   $("#cloudError").textContent = ""; cloudKind(); $("#cloudDlg").showModal();
 }
@@ -637,13 +655,95 @@ cf.addEventListener("submit", async (ev) => {
   const k = cf.kind.value, d = cloud.cfg.defaults;
   const np = { slug: cf.slug.value.trim(), name: cf.name.value.trim() || cf.slug.value.trim(), kind: k,
                base_url: cf.base_url.value.trim() || d.base_url[k], model: cf.model.value.trim() || d.model[k],
-               enabled: cf.enabled.checked, headers: cf.headers.value };
+               enabled: cf.enabled.checked, fallback: cf.fallback.checked, headers: cf.headers.value, min_tokens: +cf.min_tokens.value || 0 };
   if (cf.api_key.value.trim()) np.api_key = cf.api_key.value.trim();
   const ps = cloud.cfg.providers.map(strip);
   const i = ps.findIndex((x) => x.slug === cloud.editing);
   if (i >= 0) ps[i] = np; else ps.push(np);
   try { await saveCloud(ps); cf.api_key.value = ""; $("#cloudDlg").close(); }
   catch (e) { $("#cloudError").textContent = e.message; }
+});
+
+// ---------------- GPU turns ----------------
+// Settings save as soon as they change; the line under them says so, or what was wrong
+function saved(sel, e) {
+  const el = $(sel); el.textContent = e ? e.message : "Saved."; el.classList.toggle("error", !!e);
+  clearTimeout(el._t); if (!e) el._t = setTimeout(() => { el.textContent = ""; }, 2500);
+}
+async function loadTurns() {
+  const t = await api("GET", "/api/gpu-turns");
+  $("#turnStrict").checked = t.gpu_strict_turns;
+  $("#turnLlm").value = +(t.comfyui_wait_s / 60).toFixed(1); $("#turnComfy").value = +(t.comfyui_llm_wait_s / 60).toFixed(1);
+}
+for (const id of ["turnStrict", "turnLlm", "turnComfy"]) {
+  $("#" + id).onchange = async () => {
+    try {
+      await api("PUT", "/api/gpu-turns", { gpu_strict_turns: $("#turnStrict").checked, comfyui_wait_s: Math.round($("#turnLlm").value * 60),
+                                           comfyui_llm_wait_s: Math.round($("#turnComfy").value * 60) });
+      saved("#turnMsg");
+    } catch (e) { saved("#turnMsg", e); loadTurns().catch(() => {}); }
+  };
+}
+
+// ---------------- smart-llm ----------------
+const smart = { cfg: null };
+async function loadSmart() { smart.cfg = await api("GET", "/api/router"); renderSmart(); }
+function smartUse() {
+  const c = smart.cfg, l = c.claude.limits, pct = (w) => (l[w] && l[w].used != null ? Math.round(l[w].used * 100) + "%" : "?");
+  const till = (w) => (l[w] && l[w].resets_at * 1000 > Date.now() ? ", resets " + new Date(l[w].resets_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "");
+  $("#smartUse").innerHTML = (c.claude_closed ? `<span class="error">Claude is not used now: ${esc(c.claude_closed)}.</span> ` : "")
+    + `Claude: ${c.claude.claude_5h} request(s) from here in 5 hours` + (Object.keys(l).length ? ` · plan used when last asked: 5-hour ${pct("five_hour")}${esc(till("five_hour"))}; week ${pct("seven_day")}${esc(till("seven_day"))}` : "");
+  for (const tr of document.querySelectorAll("#smartRows tr")) $("[data-used]", tr).textContent = c.used[tr.dataset.tier];
+}
+function renderSmart() {
+  const c = smart.cfg;
+  $("#smartOn").checked = c.enabled; $("#smartClaude").checked = c.allow_claude; $("#smartSort").value = c.classifier;
+  $("#smartCap").value = c.claude_cap_5h; $("#smart5h").value = c.claude_max_5h_pct; $("#smartWeek").value = c.claude_max_week_pct;
+  const opt = (v, label, cur) => `<option value="${esc(v)}" ${v === cur ? "selected" : ""}>${esc(label)}</option>`;
+  $("#smartRows").innerHTML = Object.entries(c.tiers).map(([t, r]) => {
+    const provs = [["local", "Local model"], ...c.providers.map((p) => [p.slug, p.name + (p.ready ? "" : " (off)")])];
+    if (!provs.some(([s]) => s === r.provider)) provs.push([r.provider, r.provider + " (not set up)"]);
+    const kind = (c.providers.find((p) => p.slug === r.provider) || {}).kind;
+    const list = r.provider === "local" ? c.local_models : kind === "openai" ? null : c.claude_models;
+    const model = list ? `<select data-k="model">${(list.includes(r.model) ? list : [r.model, ...list]).map((m) => opt(m, m, r.model)).join("")}</select>`
+      : `<input data-k="model" value="${esc(r.model)}">`;
+    return `<tr data-tier="${t}"><td><input type="checkbox" data-k="enabled" ${r.enabled ? "checked" : ""} aria-label="${t} on"></td>
+      <td><b>${t}</b><div class="small">${esc(c.what[t])}</div></td>
+      <td><select data-k="provider">${provs.map(([s, n]) => opt(s, n, r.provider)).join("")}</select></td><td>${model}</td>
+      <td><select data-k="effort" ${r.provider === "local" ? "disabled" : ""}>${opt("", "default", r.effort)}${c.efforts.map((x) => opt(x, x, r.effort)).join("")}</select></td>
+      <td><input data-k="cap_5h" type="number" min="0" value="${r.cap_5h}" ${r.provider === "local" ? "disabled" : ""}></td><td class="num" data-used></td>
+      <td><textarea data-k="keywords" rows="2">${esc(r.keywords.join(", "))}</textarea></td></tr>`;
+  }).join("");
+  smartUse();
+}
+async function saveSmart(body) {
+  try { smart.cfg = await api("PUT", "/api/router", body); saved("#smartMsg"); } catch (e) { saved("#smartMsg", e); }
+  renderSmart();
+}
+for (const [id, k] of [["smartOn", "enabled"], ["smartClaude", "allow_claude"], ["smartSort", "classifier"], ["smartCap", "claude_cap_5h"],
+                       ["smart5h", "claude_max_5h_pct"], ["smartWeek", "claude_max_week_pct"]]) {
+  const el = $("#" + id); el.onchange = () => saveSmart({ [k]: el.type === "checkbox" ? el.checked : el.value });
+}
+$("#smartRows").addEventListener("change", (ev) => {
+  const el = ev.target, k = el.dataset.k, tier = el.closest("tr").dataset.tier, c = smart.cfg, r = { [k]: el.type === "checkbox" ? el.checked : el.value };
+  if (k === "provider") {                       // another provider has other models: start with one it has
+    const p = c.providers.find((x) => x.slug === el.value), cur = c.tiers[tier].model;
+    r.model = el.value === "local" ? c.local_models[0] : p && p.kind !== "openai" && c.claude_models.includes(cur) ? cur : p ? p.model : cur;
+  }
+  saveSmart({ tiers: { [tier]: r } });
+});
+$("#smartReset").onclick = async () => {
+  if (!confirm("Put the Smart LLM routes, limits and keywords back to the defaults?")) return;
+  try { smart.cfg = await api("POST", "/api/router/reset"); renderSmart(); saved("#smartMsg"); } catch (e) { saved("#smartMsg", e); }
+};
+$("#smartTry").addEventListener("submit", async (ev) => {
+  ev.preventDefault();
+  const text = $("#smartText").value.trim(), out = $("#smartOut"); if (!text) return;
+  out.textContent = "…";
+  try {
+    const r = await api("POST", "/api/router/test", { text });
+    out.innerHTML = `<b>${esc(r.tier)}</b> (${esc(r.why)}): ${r.order.map(esc).join(" → ")}${r.skipped.length ? " · skipped: " + esc(r.skipped.join("; ")) : ""}${smart.cfg.enabled ? "" : " · Smart routing is off, so the local model would answer."}`;
+  } catch (e) { out.textContent = e.message; }
 });
 
 async function refresh() {
@@ -661,10 +761,17 @@ async function refresh() {
   $("#roots").textContent = "/opt/comfyui/models/llm";
   renderLibrary();
   loadCloud().catch(() => {});
+  loadTurns().catch(() => {});
+  loadSmart().catch(() => {});
   await refresh();
   loadServices();
   loadDownloads();
   setInterval(refresh, 3000);
   setInterval(loadServices, 15000);
+  setInterval(async () => {                      // only the usage: a row being edited keeps its text
+    if (!smart.cfg) return;
+    const c = await api("GET", "/api/router").catch(() => null); if (!c) return;
+    Object.assign(smart.cfg, { used: c.used, claude: c.claude, claude_closed: c.claude_closed }); smartUse();
+  }, 15000);
   setInterval(async () => { state.models = await api("GET", "/api/models"); renderLibrary(); }, 30000);
 })();

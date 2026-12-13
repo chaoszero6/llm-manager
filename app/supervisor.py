@@ -19,8 +19,19 @@ ACTIVE = ("active", "activating", "reloading")
 LAST_FILE = RUNNING_FILE.parent / "last.json"   # the profile started last, for the model name "current"
 
 
+COMFY_TICKET_GRACE_S = 60     # a ComfyUI start that gave up waiting keeps its place this long, for the caller's retry
+
+
 class Busy(Exception):
     """The GPU is in use by a render; try later."""
+
+
+class ComfyBusy(Busy):
+    """ComfyUI has the card, or is next in line for it: an LLM request waits longer for this (comfyui_wait_s)."""
+
+
+class Gone(Exception):
+    """Whoever asked has hung up (or was aborted): stop waiting for them."""
 
 
 class Proc:
@@ -58,6 +69,8 @@ class Supervisor:
         self.units: dict[str, dict] = {}      # systemd units started/stopped here: action, detail, error
         self.comfy: dict = {}                 # running ComfyUI: vram_mib, busy, last_active, freed_at (see comfy_poll)
         self.comfy_started: float | None = None   # when ComfyUI was last started here, for whoever asked (see comfy_busy)
+        self.comfy_tickets = 0                # ComfyUI starts waiting for LLM answers to end: ComfyUI is next in line
+        self.comfy_grace = 0.0                # ... and until when a start that gave up keeps its place
 
     # ---------- bookkeeping ----------
     def note(self, msg: str) -> None:
@@ -125,12 +138,36 @@ class Supervisor:
             last = used
             await asyncio.sleep(1.5)
 
+    def comfy_next(self) -> str | None:
+        """A reason if ComfyUI is next in line for the card: GPU LLM requests then queue behind it."""
+        if self.comfy_tickets or time.time() < self.comfy_grace:
+            return "ComfyUI is next in line for the GPU"
+        return None
+
+    async def gpu_wait(self, p: dict) -> Busy | None:
+        """Why a request for this profile can't be answered now, or None. ComfyUI comes first: its jobs, a media
+        job's lock, and a start that is waiting for the card all go before a GPU LLM, a loaded one included."""
+        if not p.get("gpu"):
+            return None
+        shared = profiles.shares_card(p)
+        if not shared and (why := self.comfy_next()):
+            return ComfyBusy(why)
+        if self.status(p["slug"]) == "running":
+            return None
+        return await self._card_busy(shared)
+
+    async def _card_busy(self, shared: bool) -> Busy | None:
+        if why := system.render_busy():
+            return ComfyBusy(why) if system.media_hold() and not system.film_render() else Busy(why)
+        if not shared and (why := self.comfy_next() or await self.comfy_busy()):
+            return ComfyBusy(why)
+        return None
+
     async def claim_gpu(self, slug: str) -> None:
-        coexist = bool((profiles.get(slug) or {}).get("coexist"))
-        # a coexist profile shares the card with ComfyUI: a ComfyUI job is not its turn to wait for
-        busy = system.render_busy() or (None if coexist else await self.comfy_busy())
-        if busy:
-            raise Busy(busy)
+        coexist = profiles.shares_card(profiles.get(slug))
+        # a profile that shares the card with ComfyUI does not wait for a ComfyUI job
+        if busy := await self._card_busy(coexist):
+            raise busy
         freed = False
         others = [o for o in self.running_gpu() if o.slug != slug]
         # a model that is loading for someone, or answering someone, is not taken from them: this request waits
@@ -182,21 +219,56 @@ class Supervisor:
             return f"ComfyUI was started {time.time() - t0:.0f} s ago for a job that has not run yet"
         return None
 
-    async def comfy_start(self, unit: str, force: bool, wait: bool, caller: int | None = None) -> bool:
-        """Hand the GPU to ComfyUI. Under the GPU lock, so a model load cannot slip in between the check and the
-        start (both would then be on the card); a start in progress then holds the card for its first job.
-        A coexist model holds a VRAM reserve for ComfyUI and stays on the card: only the other models leave."""
-        async with self.gpu_lock:
-            busy = await asyncio.to_thread(system.comfy_block, caller)
-            if busy:
+    def _leaving(self) -> list[Proc]:
+        """The GPU models that make room for ComfyUI: all but those that share the card with it."""
+        return [p for p in self.running_gpu() if not profiles.shares_card(profiles.get(p.slug))]
+
+    async def comfy_start(self, unit: str, force: bool, wait: bool, caller: int | None = None, gone=None) -> bool:
+        """Hand the GPU to ComfyUI. It takes a ticket first: LLM answers that are running end in peace, new LLM
+        requests queue behind ComfyUI. If the answers take longer than comfyui_llm_wait_s the caller gets Busy and
+        keeps its place for a minute, for its retry. `gone` (async, optional) says the caller has hung up.
+        The handover itself is under the GPU lock, so a model load cannot slip in between the check and the start
+        (both would then be on the card); a start in progress then holds the card for its first job."""
+        async def check():
+            if busy := await asyncio.to_thread(system.comfy_block, caller):
                 raise Busy(busy)
-            leaving = [p for p in self.running_gpu() if not (profiles.get(p.slug) or {}).get("coexist")]
+            leaving = self._leaving()
             if leaving and not force:
                 raise ValueError(f"GPU model running: {', '.join(p.slug for p in leaving)}. Starting ComfyUI stops it.")
-            for p in leaving:
-                await self.stop(p.slug, reason="GPU handed to ComfyUI")
-            self.comfy_started = time.time()
-            ok = await self.unit_start(unit, "comfyui", wait=False)
+            return leaving
+
+        await check()
+        self.comfy_tickets += 1
+        try:
+            deadline = time.time() + float(SETTINGS.get("comfyui_llm_wait_s", 300))
+            told = False
+            while True:
+                # quiet twice in a row: a request between "model ready" and "request sent" is counted by neither
+                for _ in range(2):
+                    while users := [p for p in self._leaving() if p.active or p.waiters]:
+                        what = ", ".join(f"{p.slug} ({p.active} answering, {p.waiters} waiting for it to load)" for p in users)
+                        if not told:
+                            told = True
+                            self.note(f"ComfyUI waits for the LLM to finish: {what}")
+                        if gone and await gone():
+                            raise Gone("the caller hung up")
+                        if time.time() > deadline:
+                            self.comfy_grace = time.time() + COMFY_TICKET_GRACE_S
+                            raise Busy(f"the LLM is still answering: {what}; ComfyUI is next in line, ask again")
+                        await asyncio.sleep(1)
+                    await asyncio.sleep(0.2)
+                async with self.gpu_lock:
+                    leaving = await check()
+                    if any(p.active or p.waiters for p in leaving):
+                        continue                     # one slipped in while we waited for the lock
+                    for p in leaving:
+                        await self.stop(p.slug, reason="GPU handed to ComfyUI")
+                    self.comfy_started = time.time()
+                    self.comfy_grace = 0.0
+                    ok = await self.unit_start(unit, "comfyui", wait=False)
+                break
+        finally:
+            self.comfy_tickets -= 1
         if ok and wait and self.units.get(unit, {}).get("task"):
             ok = await asyncio.shield(self.units[unit]["task"])
         return ok
@@ -551,22 +623,30 @@ class Supervisor:
         finally:
             u.update(action=None, detail="")
 
-    async def ensure(self, slug: str) -> Proc:
-        """For the API: start the model if needed (waiting out a render) and wait until it answers."""
-        deadline = time.time() + SETTINGS["render_wait_s"]
+    async def ensure(self, slug: str, gone=None) -> Proc:
+        """For the API: start the model if needed and wait until it answers. ComfyUI's jobs and a ComfyUI that is
+        next in line are waited out (comfyui_wait_s), also when the model is loaded; a render for render_wait_s.
+        `gone()` (optional) says nobody wants the answer any more: then nothing is loaded."""
+        t0 = time.time()
         while True:
+            if gone and gone():
+                raise Gone(f"nobody is waiting for {slug} any more")
             cur = self.procs.get(slug)
-            if cur and cur.status == "running":
-                return cur
-            if cur and cur.status == "starting":
-                break
             try:
+                p = profiles.get(slug)
+                if p and p["gpu"] and not profiles.shares_card(p) and (why := self.comfy_next()):
+                    raise ComfyBusy(why)
+                if cur and cur.status == "running":
+                    return cur
+                if cur and cur.status == "starting":
+                    break
                 await self.start(slug)
                 break
-            except Busy:
-                if time.time() > deadline:
+            except Busy as e:
+                limit = SETTINGS.get("comfyui_wait_s", 3600) if isinstance(e, ComfyBusy) else SETTINGS["render_wait_s"]
+                if time.time() - t0 > limit:
                     raise
-                await asyncio.sleep(10)
+                await asyncio.sleep(WAIT_POLL_S)
         proc = self.procs[slug]
         proc.waiters += 1
         try:
@@ -603,6 +683,7 @@ class Supervisor:
                                 self._spawn(p, proc)
                         except Exception as e:      # noqa: BLE001 - shown in the page
                             proc.status, proc.error = "failed", str(e)
+                            proc.ready.set()        # requests waiting for it to load hear of it now
                     else:
                         proc.status, proc.error = "failed", f"exited with code {code} after {proc.restarts} restarts"
                         proc.ready.set()
@@ -621,6 +702,7 @@ class Supervisor:
                         await self.stop(proc.slug, reason=f"idle for {idle} min")
 
 
+WAIT_POLL_S = 2.0          # how often a request waiting for the card looks again
 COMFY_BASE_MIB = 1024      # VRAM a ComfyUI with nothing loaded still holds (CUDA context); below this there is nothing to free
 
 

@@ -173,7 +173,10 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
 
     if p["engine"] in ("basalt", "basalt-old"):
         a = [eng["bin"], "serve", w, "--python", eng["python"], "--host", host, "--port", port, "--alias", slug,
-             "--max-context", str(o("ctx")), "--kv", o("kv")]
+             "--max-context", str(o("ctx")), "--kv", o("kv"),
+             # a client that sends no max_tokens gets the whole context as its output cap; without this the
+             # engine refuses any prompt (400) and the manager hands it to the cloud as "does not fit"
+             "--fit-max-tokens"]
         if not o("spec"):
             a += ["--spec", "0"]
         if o("vision"):
