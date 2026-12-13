@@ -9,7 +9,8 @@ a provider and model: "local" and a profile, or a cloud provider and one of its 
 Within an hour a conversation moves up to a higher tier when it needs one, but not back down: the answers keep one voice.
 
 A route that can't serve (off, over its cap, Claude resting, or a request with tools) passes the request down:
-Opus -> Sonnet -> Haiku -> the local model, which waits for its turn on the GPU like any other request."""
+Opus -> Sonnet -> Haiku -> the route's local backup, which waits for its turn on the GPU like any other request. When the
+Claude plan's limit is reached, the backup answers at once, without asking the lower Claude models."""
 import hashlib
 import json
 import logging
@@ -24,6 +25,7 @@ from .config import ETC, write_json
 log = logging.getLogger("router")
 FILE = ETC / "router.json"
 LOCAL = "local"
+BACKUP = "qwen4-ou-basalt-1m"         # the local profile every route starts out with
 HEADER = "x-llm-route"
 KEEP_S = 3600
 CLASSIFY_S = 8
@@ -44,13 +46,13 @@ LADDER = (OPUS, SONNET, HAIKU)
 
 def defaults() -> dict:
     def route(provider, model, effort="", cap=0, keywords=()):
-        return {"enabled": True, "provider": provider, "model": model, "effort": effort, "cap_5h": cap,
+        return {"enabled": True, "provider": provider, "model": model, "effort": effort, "cap_5h": cap, "backup": BACKUP,
                 "keywords": list(keywords)}
     return {
         "enabled": False, "allow_claude": True, "classifier": "local",
         "claude_cap_5h": 30, "claude_max_5h_pct": 80, "claude_max_week_pct": 90,
         "tiers": {
-            "basic": route(LOCAL, "qwen4-ou-basalt-1m"),
+            "basic": route(LOCAL, BACKUP),
             "creative-light": route("claude", HAIKU, "low", 0, ["caption", "tagline", "slogan", "hashtag", "catchy title",
                                                                  "ad copy", "image prompt", "blurb"]),
             "medium": route("claude", HAIKU, "medium", 0, ["analyse", "analyze", "compare", "write a script", "write code",
@@ -111,7 +113,7 @@ def update(new: dict) -> dict:
         if not isinstance(raw, dict):
             raise ValueError(f"{t}: the route must be an object")
         r = d["tiers"][t]
-        old = (r["provider"], r["model"])
+        old, old_backup = (r["provider"], r["model"]), r["backup"]
         if "enabled" in raw:
             r["enabled"] = bool(raw["enabled"])
         r["provider"] = str(raw.get("provider", r["provider"])).strip()
@@ -124,6 +126,9 @@ def update(new: dict) -> dict:
                 raise ValueError(f"{t}: there is no local profile called {r['model']}")
             if r["provider"] != LOCAL and r["provider"] not in known:
                 raise ValueError(f"{t}: there is no provider called {r['provider']}")
+        r["backup"] = str(raw.get("backup", old_backup) or "").strip()
+        if r["backup"] != old_backup and not profiles.get(r["backup"]):
+            raise ValueError(f"{t}: the local backup must be a local profile")
         r["effort"] = str(raw.get("effort", r["effort"]) or "")
         if r["effort"] and r["effort"] not in claude_cli.EFFORTS:
             raise ValueError(f"{t}: effort must be one of {', '.join(claude_cli.EFFORTS)}")
@@ -278,9 +283,12 @@ def claude_closed(cfg: dict) -> str:
 
 
 def _local(cfg: dict, tier: str = "basic") -> str:
-    """The local profile that ends a tier's chain: its own, else the basic tier's, else the default. "" if none exists."""
-    routes = [cfg["tiers"][tier], cfg["tiers"]["basic"], defaults()["tiers"]["basic"]]
-    return next((r["model"] for r in routes if r["provider"] == LOCAL and profiles.get(r["model"])), "")
+    """The local profile that ends a tier's chain: its own model if it is a local route, else its backup. One that was
+    deleted is passed over for the basic tier's, then the default. "" if none exists."""
+    r, basic = cfg["tiers"][tier], cfg["tiers"]["basic"]
+    names = [x["model"] for x in (r,) if x["provider"] == LOCAL] + [r["backup"]]
+    names += [basic["model"] if basic["provider"] == LOCAL else basic["backup"], BACKUP]
+    return next((n for n in names if profiles.get(n)), "")
 
 
 def steps(tier: str, path: str, body: dict, cfg: dict) -> tuple[list[dict], str, list[str]]:

@@ -84,8 +84,8 @@ def claude():
     mode = (D / "claude_mode").read_text() if (D / "claude_mode").exists() else ""
     used = float((D / "claude_used").read_text()) if (D / "claude_used").exists() else 0.1
     win = {"five_hour": {"utilization": used, "resetsAt": time.time() + 3600}}
-    if mode == "limit":
-        out(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + 3600, "unifiedWindows": win})
+    if mode.startswith("limit"):                           # "limit", or "limit <seconds until it resets>"
+        out(type="rate_limit_event", rate_limit_info={"status": "rejected", "resetsAt": time.time() + float(mode[5:] or 3600), "unifiedWindows": win})
         out(type="result", subtype="success", is_error=True, result="You've hit your limit · resets 5pm")
         sys.exit(1)
 

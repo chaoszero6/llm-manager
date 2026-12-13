@@ -69,10 +69,10 @@
       </div>
       <p class="muted" id="smartUse"></p>
       <div class="table-wrap"><table class="routes">
-        <thead><tr><th>On</th><th>Kind of request</th><th>Goes to</th><th>Model</th><th>Effort</th><th title="Most requests in 5 hours; 0 = no limit">Cap / 5 h</th><th class="num">Used</th><th>Keywords (comma-separated)</th></tr></thead>
+        <thead><tr><th>On</th><th>Kind of request</th><th>Goes to</th><th>Model</th><th>Effort</th><th title="Most requests in 5 hours; 0 = no limit">Cap / 5 h</th><th class="num">Used</th><th title="Answers when the model on the left can't: the plan's limit or a cap is reached, or it is off">Local backup</th><th>Keywords (comma-separated)</th></tr></thead>
         <tbody id="smartRows"></tbody></table></div>
       <datalist id="claudeModels"></datalist>
-      <p class="muted">When a model can't be used (off, over its cap, Claude's limit reached, or the request carries an agent's tools), the next one down answers: Opus → Sonnet → Haiku → local.</p>
+      <p class="muted">When a model can't be used (off, over its cap, Claude's limit reached, or the request carries an agent's tools), the next one down answers: Opus → Sonnet → Haiku → the row's <b>local backup</b>. When Claude's limit is reached, the local backup answers at once, until the limit resets.</p>
       <p id="smartMsg" class="save-msg"></p>
       <form id="smartTry" class="hub-form"><input id="smartText" placeholder="Try a prompt: see where it would go, without sending it" autocomplete="off"><button class="btn">Try</button></form>
       <p id="smartOut" class="muted"></p>

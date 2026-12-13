@@ -173,8 +173,9 @@ is off, `smart-llm` is the local model.
 - **The tier** comes from the header `x-llm-route: <tier>` if the caller sends it; else the loaded local model sorts the
   request if it is idle (0.1 s; nothing is loaded for this); else keywords and length decide. Within an hour a
   conversation (same system prompt and first message) moves up to a higher tier, but not back down.
-- **When the model can't be used**, the next one down answers: Opus, Sonnet, Haiku, then the local model, which waits its
-  turn for the GPU. Reasons: the route is off or over its cap, the Claude plan's limit (or the share of it set on the
+- **When the model can't be used**, the next one down answers: Opus, Sonnet, Haiku, then the route's **local backup**
+  (`backup`, a local profile; `qwen4-ou-basalt-1m` by default), which waits its turn for the GPU. When the plan's limit
+  is reached, the backup answers at once, until the limit resets. Reasons: the route is off or over its cap, the Claude plan's limit (or the share of it set on the
   page) is reached, or the request has `tools` or a `response_format`. So **an agent with tools always gets the local
   model**, unless a route goes to a provider that takes tools.
 - `POST /api/router/test {"text": ...}` says where a prompt would go without sending it. `/monitor` shows the decision in

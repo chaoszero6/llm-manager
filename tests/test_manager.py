@@ -371,6 +371,30 @@ class Manager(unittest.TestCase):
         self.assertIn("limit is reached until", self.c.get("/api/router").json()["claude_closed"])
         self.assertEqual(self.ask("cloud:claude").status_code, 502)
 
+    def test_every_cloud_route_has_its_own_local_backup(self):
+        tiers = self.c.get("/api/router").json()["tiers"]
+        self.assertEqual({r["backup"] for r in tiers.values()}, {"qwen4-ou-basalt-1m"})
+        cloud = [t for t, r in tiers.items() if r["provider"] != "local"]
+        self.router(tiers={t: {"backup": BIG} for t in cloud} | {"creative": {"backup": SHARED}}, allow_claude=False)
+        for t in cloud:
+            self.ask("smart-llm", f"backup for {t}", headers={"x-llm-route": t})
+            self.assertEqual(self.last()["profile"], SHARED if t == "creative" else BIG, t)
+        self.ask("smart-llm", "what is 5+5")
+        self.assertEqual(self.last()["profile"], "qwen4-ou-basalt-1m")
+        self.assertEqual([x for x in self.log() if x.startswith("claude")], [])
+
+    def test_limit_reached_goes_to_the_routes_backup_until_it_resets(self):
+        self.router(tiers={"creative-major": {"backup": BIG}})
+        (self.d / "claude_mode").write_text("limit 8")
+        for text in ("Write a screenplay about limits", "Write a screenplay about more limits"):
+            self.assertEqual(self.text(self.ask("smart-llm", text)), "from the local model")
+            self.assertEqual(self.last()["profile"], BIG)
+        r = self.ask("smart-llm", "Write a screenplay about streams", stream=True)
+        self.assertEqual((r.status_code, self.last()["profile"]), (200, BIG))
+        (self.d / "claude_mode").unlink()
+        until(lambda: not self.c.get("/api/router").json()["claude_closed"], 15, "the limit to reset")
+        self.assertEqual(self.text(self.ask("smart-llm", "Write a screenplay about resets")), "Claude says hi")
+
     def test_routes_can_be_changed_and_used_at_once(self):
         self.providers(cloud=True)
         self.router(tiers={"basic": {"provider": "oc", "model": "other-model", "effort": "low"}, "creative": {"keywords": "haiku, ode"}})
@@ -382,7 +406,8 @@ class Manager(unittest.TestCase):
         self.assertEqual(self.text(self.ask("smart-llm", "an ode to coffee")), "from the local model")
 
     def test_bad_routes_are_refused(self):
-        for bad in ({"provider": "nobody"}, {"provider": "local", "model": "nope"}, {"effort": "huge"}, {"cap_5h": -1}, {"model": ""}):
+        for bad in ({"provider": "nobody"}, {"provider": "local", "model": "nope"}, {"effort": "huge"}, {"cap_5h": -1}, {"model": ""},
+                    {"backup": "nope"}, {"backup": ""}):
             self.assertEqual(self.c.put("/api/router", json={"tiers": {"basic": bad}}).status_code, 400, bad)
         self.assertEqual(self.c.put("/api/router", json={"tiers": {"nope": {}}}).status_code, 400)
 

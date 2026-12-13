@@ -132,7 +132,7 @@ tr:last-child td { border-bottom: 0; }
 .routes td:nth-child(2) { min-width: 180px; }
 .routes select, .routes input:not([type=checkbox]) { width: 100%; min-width: 110px; }
 .routes input[type=number] { min-width: 64px; width: 72px; }
-.routes select[data-k=model], .routes input[data-k=model] { min-width: 190px; }
+.routes select[data-k=model], .routes input[data-k=model], .routes select[data-k=backup] { min-width: 190px; }
 .routes select[data-k=effort] { min-width: 92px; }
 .section-head .btn { white-space: nowrap; }
 .routes textarea { width: 100%; min-width: 170px; resize: vertical; }

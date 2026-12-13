@@ -692,7 +692,7 @@ async function loadSmart() { smart.cfg = await api("GET", "/api/router"); render
 function smartUse() {
   const c = smart.cfg, l = c.claude.limits, pct = (w) => (l[w] && l[w].used != null ? Math.round(l[w].used * 100) + "%" : "?");
   const till = (w) => (l[w] && l[w].resets_at * 1000 > Date.now() ? ", resets " + new Date(l[w].resets_at * 1000).toLocaleString([], { weekday: "short", hour: "2-digit", minute: "2-digit" }) : "");
-  $("#smartUse").innerHTML = (c.claude_closed ? `<span class="error">Claude is not used now: ${esc(c.claude_closed)}.</span> ` : "")
+  $("#smartUse").innerHTML = (c.claude_closed ? `<span class="error">Claude is not used now: ${esc(c.claude_closed)}. The local backups answer.</span> ` : "")
     + `Claude: ${c.claude.claude_5h} request(s) from here in 5 hours` + (Object.keys(l).length ? ` · plan used when last asked: 5-hour ${pct("five_hour")}${esc(till("five_hour"))}; week ${pct("seven_day")}${esc(till("seven_day"))}` : "");
   for (const tr of document.querySelectorAll("#smartRows tr")) $("[data-used]", tr).textContent = c.used[tr.dataset.tier];
 }
@@ -708,11 +708,13 @@ function renderSmart() {
     const list = r.provider === "local" ? c.local_models : kind === "openai" ? null : c.claude_models;
     const model = list ? `<select data-k="model">${(list.includes(r.model) ? list : [r.model, ...list]).map((m) => opt(m, m, r.model)).join("")}</select>`
       : `<input data-k="model" value="${esc(r.model)}">`;
+    const backups = c.local_models.includes(r.backup) ? c.local_models : [r.backup, ...c.local_models];
     return `<tr data-tier="${t}"><td><input type="checkbox" data-k="enabled" ${r.enabled ? "checked" : ""} aria-label="${t} on"></td>
       <td><b>${t}</b><div class="small">${esc(c.what[t])}</div></td>
       <td><select data-k="provider">${provs.map(([s, n]) => opt(s, n, r.provider)).join("")}</select></td><td>${model}</td>
       <td><select data-k="effort" ${r.provider === "local" ? "disabled" : ""}>${opt("", "default", r.effort)}${c.efforts.map((x) => opt(x, x, r.effort)).join("")}</select></td>
       <td><input data-k="cap_5h" type="number" min="0" value="${r.cap_5h}" ${r.provider === "local" ? "disabled" : ""}></td><td class="num" data-used></td>
+      <td><select data-k="backup" ${r.provider === "local" ? "disabled" : ""} aria-label="${t} local backup">${backups.map((m) => opt(m, c.local_models.includes(m) ? m : m + " (deleted)", r.backup)).join("")}</select></td>
       <td><textarea data-k="keywords" rows="2">${esc(r.keywords.join(", "))}</textarea></td></tr>`;
   }).join("");
   smartUse();
