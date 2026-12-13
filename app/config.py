@@ -75,8 +75,6 @@ DEFAULT_SETTINGS = {
     "system_services": [
         {"unit": "fast27-uncensored.service", "gpu": True},
         {"unit": "fast27.service", "gpu": True},
-        {"unit": "ninfer-us-sidecar.service", "gpu": True},
-        {"unit": "lfm3-vl-2b-uncensored.service", "gpu": False},
     ],
     # other GPU LLM units that must not hold the card while a manager model runs
     "gpu_conflict_units": [
