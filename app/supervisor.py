@@ -7,6 +7,7 @@ import os
 import signal
 import subprocess
 import time
+from pathlib import Path
 
 import httpx
 
@@ -20,6 +21,13 @@ LAST_FILE = RUNNING_FILE.parent / "last.json"   # the profile started last, for 
 
 
 COMFY_TICKET_GRACE_S = 60     # a ComfyUI start that gave up waiting keeps its place this long, for the caller's retry
+
+
+def _environ(pid: int) -> list[bytes]:
+    try:
+        return Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    except OSError:
+        return []
 
 
 class Busy(Exception):
@@ -71,6 +79,7 @@ class Supervisor:
         self.comfy_started: float | None = None   # when ComfyUI was last started here, for whoever asked (see comfy_busy)
         self.comfy_tickets = 0                # ComfyUI starts waiting for LLM answers to end: ComfyUI is next in line
         self.comfy_grace = 0.0                # ... and until when a start that gave up keeps its place
+        self.requester: int | None = None     # pid of the local process whose request is loading a model right now
 
     # ---------- bookkeeping ----------
     def note(self, msg: str) -> None:
@@ -154,19 +163,26 @@ class Supervisor:
             return ComfyBusy(why)
         if self.status(p["slug"]) == "running":
             return None
-        return await self._card_busy(shared)
+        return await self._card_busy(shared, own=profiles.own_budget(p))
 
-    async def _card_busy(self, shared: bool) -> Busy | None:
-        if why := system.render_busy():
+    async def _card_busy(self, shared: bool, caller: int | None = None, own: bool = False) -> Busy | None:
+        if why := system.render_busy(caller):
             return ComfyBusy(why) if system.media_hold() and not system.film_render() else Busy(why)
-        if not shared and (why := self.comfy_next() or await self.comfy_busy()):
+        # a coexist model without a VRAM limit still waits for a ComfyUI job to finish (it would fight the job for
+        # VRAM); it does not wait for ComfyUI to go next in line, since ComfyUI does not wait for it either.
+        # One with a limit (`own`) has its part of the card to itself and waits for neither.
+        if not shared and (why := self.comfy_next()):
+            return ComfyBusy(why)
+        if not own and (why := await self.comfy_busy()):
             return ComfyBusy(why)
         return None
 
     async def claim_gpu(self, slug: str) -> None:
-        coexist = profiles.shares_card(profiles.get(slug))
-        # a profile that shares the card with ComfyUI does not wait for a ComfyUI job
-        if busy := await self._card_busy(coexist):
+        prof = profiles.get(slug)
+        coexist, own = profiles.shares_card(prof), profiles.own_budget(prof)
+        # self.requester is the render that asked, when the request came from one: its own
+        # process must not count as the GPU being taken by someone else.
+        if busy := await self._card_busy(coexist, self.requester, own):
             raise busy
         freed = False
         others = [o for o in self.running_gpu() if o.slug != slug]
@@ -180,6 +196,15 @@ class Supervisor:
         for other in others:
             await self.stop(other.slug, reason=f"GPU needed by {slug}")
             freed = True
+        # ComfyUI stays on the card but idle models in it (cached VRAM) make room: unload them first
+        # (a model with a VRAM limit does not need that room)
+        if coexist and not own and await self._comfy_units():
+            try:
+                await self.comfy_free(f"GPU needed by {slug}")
+            except Busy:
+                raise
+            except (ValueError, httpx.HTTPError):
+                pass                                  # not answering: the foreign-VRAM check below decides
         # a coexist profile keeps ComfyUI on the card (it holds a VRAM reserve for it); every other model takes
         # the whole card and clears ComfyUI too
         units = SETTINGS["gpu_conflict_units"] if coexist else SETTINGS["comfyui_units"] + SETTINGS["gpu_conflict_units"]
@@ -201,6 +226,8 @@ class Supervisor:
         if foreign:
             top = max(foreign, key=lambda p: p["mib"])
             raise Busy(f"GPU memory held outside the manager: {top['mib']} MiB by pid {top['pid']} ({top['cmd'][:80]})")
+        if coexist:
+            await self.comfy_share(True, restart=True)
 
     async def comfy_busy(self) -> str | None:
         """A reason if ComfyUI has a job running or queued: an LLM request then waits instead of killing it.
@@ -222,6 +249,38 @@ class Supervisor:
     def _leaving(self) -> list[Proc]:
         """The GPU models that make room for ComfyUI: all but those that share the card with it."""
         return [p for p in self.running_gpu() if not profiles.shares_card(profiles.get(p.slug))]
+
+    async def comfy_share(self, shared: bool, restart: bool = False) -> None:
+        """Set ComfyUI's VRAM limit for what is on the card: comfyui_share_limit_mib beside a model that shares it,
+        none otherwise. ComfyUI reads it when it starts, so one that runs with the other setting is stopped (and,
+        with restart, started again). Never one with a job: it gets the setting at its next start."""
+        limit = int(SETTINGS.get("comfyui_share_limit_mib") or 0)
+        if not limit:
+            return
+        unit = SETTINGS["comfyui_units"][0]
+        dropin = Path(SETTINGS["comfyui_share_dropin"])
+        want = f"[Service]\nEnvironment=COMFYUI_VRAM_LIMIT_MIB={limit}\n" if shared else ""
+        if (dropin.read_text() if dropin.exists() else "") != want:
+            if want:
+                dropin.parent.mkdir(parents=True, exist_ok=True)
+                dropin.write_text(want)
+            else:
+                dropin.unlink()
+            rc, out = await system.run("systemctl", "daemon-reload", timeout=60)
+            if rc != 0:
+                self.note(f"ComfyUI's VRAM limit is not set: daemon-reload failed: {out}")
+                return
+        if await system.unit_state(unit) not in ACTIVE:
+            return
+        capped = f"COMFYUI_VRAM_LIMIT_MIB={limit}".encode()
+        if any(capped in _environ(pid) for pid in await system.unit_pids(unit)) == shared:
+            return
+        if await self.comfy_busy():
+            self.note("ComfyUI has a job: its VRAM limit changes at its next start")
+            return
+        why = f"to limit it to {limit} MiB" if shared else "to give it the whole card"
+        if await self.unit_stop(unit, reason=f"restart {why}") and restart:
+            await self.unit_start(unit, "comfyui", wait=False)
 
     async def comfy_start(self, unit: str, force: bool, wait: bool, caller: int | None = None, gone=None) -> bool:
         """Hand the GPU to ComfyUI. It takes a ticket first: LLM answers that are running end in peace, new LLM
@@ -263,6 +322,8 @@ class Supervisor:
                         continue                     # one slipped in while we waited for the lock
                     for p in leaving:
                         await self.stop(p.slug, reason="GPU handed to ComfyUI")
+                    await self.comfy_share(any(profiles.shares_card(profiles.get(p.slug)) for p in self.running_gpu()
+                                               if p not in leaving))
                     self.comfy_started = time.time()
                     self.comfy_grace = 0.0
                     ok = await self.unit_start(unit, "comfyui", wait=False)
@@ -331,7 +392,11 @@ class Supervisor:
 
     async def _comfy_auto_free(self) -> None:
         c = await self.comfy_poll()
-        mins = int(SETTINGS.get("comfyui_idle_free_min") or 0)
+        # a model that shares the card without a VRAM limit needs ComfyUI's cached VRAM back, or its KV pool runs out:
+        # free it after 1 idle min
+        running = [profiles.get(p.slug) for p in self.running_gpu()]
+        shared = any(profiles.shares_card(p) and not profiles.own_budget(p) for p in running)
+        mins = 1 if shared else int(SETTINGS.get("comfyui_idle_free_min") or 0)
         if (not c or mins <= 0 or c["idle_s"] is None or c["idle_s"] < mins * 60
                 or c["vram_mib"] <= COMFY_BASE_MIB
                 or (c.get("freed_at") and (c.get("last_active") or 0) <= c["freed_at"])):   # no job since the last free
@@ -399,6 +464,7 @@ class Supervisor:
                 if cur and cur.status in ("starting", "running"):
                     return cur
                 await self.claim_gpu(slug)
+                self.requester = None          # the request that needed the card has it; later restarts must not inherit it
                 proc = Proc(p, argv)
                 self.procs[slug] = proc
                 self._spawn(p, proc)

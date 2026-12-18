@@ -44,6 +44,10 @@ class H(BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)) or b"{}")
+        if self.path == "/free":                            # ComfyUI: unload the models
+            log("comfyui free")
+            (D / "comfy_vram").unlink(missing_ok=True)
+            return self.send({})
         text = json.dumps(body.get("messages"))
         if "You sort requests" in text:                     # the router's classifier
             f = D / "classify"
@@ -54,10 +58,21 @@ class H(BaseHTTPRequestHandler):
             return self.send(self.reply("from the cloud") if st == 200 else {"error": "no"}, st)
         if "ping" not in text:
             log("engine answers")
+        # KVFULL: never any room; KVCOMFY: none until ComfyUI gives its memory back
+        if "KVFULL" in text or ("KVCOMFY" in text and (D / "comfy_vram").exists()):
+            err = {"error": {"message": "the KV pool has no room for this prompt (no running slot to preempt)"}}
+            return self.stream(err) if body.get("stream") else self.send(err, 503)
+        if body.get("stream"):
+            return self.stream({"choices": [{"index": 0, "delta": {"content": "streamed"}}]})
         if "SLOW" in text:
             time.sleep(float(text.split("SLOW")[1].split()[0]))
             log("engine done")
         self.send(self.reply("from the local model"))
+
+    def stream(self, ev):
+        head = {"choices": [{"index": 0, "delta": {"role": "assistant", "content": ""}}]}
+        self.send(b": keep-alive\n\n" + b"".join(b"data: " + json.dumps(e).encode() + b"\n\n" for e in (head, ev)) + b"data: [DONE]\n\n",
+                  ctype="text/event-stream")
 
     def reply(self, text):
         return {"choices": [{"index": 0, "message": {"role": "assistant", "content": text}, "finish_reason": "stop"}],
@@ -112,6 +127,10 @@ def systemctl():
     alive = bool(pid and os.path.exists(f"/proc/{pid}") and open(f"/proc/{pid}/stat").read().rsplit(")", 1)[1].split()[0] != "Z")
     if verb == "is-active":
         print("active" if unit == "comfyui.service" and alive else "inactive")
+    elif verb == "show" and unit == "comfyui.service" and alive:       # its cgroup: a folder of ours, seen from /sys/fs/cgroup
+        (D / "cg").mkdir(exist_ok=True)
+        (D / "cg" / "cgroup.procs").write_text(str(pid))
+        print(f"/../../..{D}/cg")
     elif verb == "start" and unit == "comfyui.service" and not alive:
         log("comfyui start")
         p = subprocess.Popen([sys.executable, __file__, "comfy", os.environ["FAKE_COMFY_PORT"]], start_new_session=True,
@@ -131,8 +150,12 @@ if __name__ == "__main__":
     elif me == "claude":
         claude()
     elif me == "nvidia-smi":
-        print("Fake GPU, 100, 32000, 0, 30, 20" if any("name" in a for a in sys.argv) else "")
+        if any("name" in a for a in sys.argv):
+            print("Fake GPU, 100, 32000, 0, 30, 20")
+        elif any("compute-apps" in a for a in sys.argv) and (D / "comfy_vram").exists() and (D / "comfy.pid").exists():
+            print(f"{(D / 'comfy.pid').read_text()}, 14000")
     elif me == "aria2c":
         pass
     elif me == "engine":
+        (D / "engine_limit").write_text(os.environ.get("BASALT_VRAM_LIMIT_MIB", ""))
         serve("engine", int(sys.argv[sys.argv.index("--port") + 1]))

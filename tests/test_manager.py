@@ -21,7 +21,7 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 FAKES = ROOT / "tests" / "fakes.py"
-BIG, SHARED = "big", "shared"
+BIG, SHARED, CAPPED = "big", "shared", "capped"     # capped: shares the card within a VRAM limit
 
 
 def free_port() -> int:
@@ -61,10 +61,11 @@ class Manager(unittest.TestCase):
             "download_store_hdd": str(cls.tmp / "dl"), "comfy_models_root": str(cls.tmp / "models")}))
         (etc / "engines.json").write_text(json.dumps({"basalt": {"label": "fake", "bin": str(bin_ / "engine"), "python": sys.executable,
                                                                  "formats": ["basalt"], "health": "/v1/models"}}))
-        for slug, coexist in ((BIG, False), (SHARED, True), ("qwen4-ou-basalt-1m", True)):
+        for slug, coexist in ((BIG, False), (SHARED, True), ("qwen4-ou-basalt-500k", True), (CAPPED, True)):
             (etc / "profiles" / f"{slug}.json").write_text(json.dumps({
                 "slug": slug, "name": slug, "engine": "basalt", "model": "", "weights": str(w), "mmproj": None, "draft": None, "gpu": True,
-                "coexist": coexist, "port": free_port(), "aliases": [], "idle_minutes": 0, "options": {}, "extra_args": "", "env": {}}))
+                "coexist": coexist, "port": free_port(), "aliases": [], "idle_minutes": 0,
+                "options": {"vram_limit_mib": "15872"} if slug == CAPPED else {}, "extra_args": "", "env": {}}))
         env = {k: v for k, v in os.environ.items() if k != "RTK"} | {
             "PATH": f"{bin_}:{os.environ['PATH']}", "LLM_MANAGER_ETC": str(etc), "LLM_MANAGER_VAR": str(var), "FAKE_DIR": str(cls.d),
             "FAKE_COMFY_PORT": str(cls.comfy), "ANTHROPIC_API_KEY": "must-not-leak"}
@@ -101,7 +102,7 @@ class Manager(unittest.TestCase):
         for p in self.status()["running"]:
             self.c.post(f"/api/profiles/{p['slug']}/stop")
         self.c.post("/api/comfyui/stop")
-        for f in ("log", "comfy_job", "comfy_ran", "classify", "claude_mode", "claude_used", "cloud_status", "claude_last.json"):
+        for f in ("log", "comfy_job", "comfy_ran", "comfy_vram", "classify", "claude_mode", "claude_used", "cloud_status", "claude_last.json"):
             (self.d / f).unlink(missing_ok=True)
         self.turns(gpu_strict_turns=True, comfyui_wait_s=60, comfyui_llm_wait_s=30)
         self.providers()
@@ -236,6 +237,63 @@ class Manager(unittest.TestCase):
         (self.d / "comfy_job").touch()
         self.assertEqual([p["slug"] for p in self.status()["running"]], [SHARED])
         self.assertEqual(self.text(self.ask(SHARED)), "from the local model")
+
+    def test_coexist_without_a_limit_waits_for_the_comfyui_job(self):
+        self.turns(gpu_strict_turns=False, comfyui_wait_s=3)
+        self.busy()
+        self.assertEqual(self.ask(SHARED).status_code, 503)
+
+    def test_capped_model_is_independent_of_comfyui(self):
+        self.turns(gpu_strict_turns=False, comfyui_wait_s=3)
+        self.busy()
+        self.assertEqual(self.text(self.ask(CAPPED)), "from the local model")      # loads during the job
+        self.assertEqual((self.d / "engine_limit").read_text(), "15872")
+        t0 = time.time()
+        self.assertEqual(self.ask(CAPPED, "KVFULL").status_code, 503)               # its own pool: no wait for ComfyUI's job
+        self.assertLess(time.time() - t0, 10)
+        self.assertEqual(self.log().count("engine answers"), 3)                     # asked once more all the same
+        self.assertNotIn("comfyui free", self.log())
+        self.assertNotIn("comfyui stop", self.log())
+
+    def test_capped_model_leaves_idle_comfyui_models_alone(self):
+        self.turns(gpu_strict_turns=False)
+        self.comfy_start()
+        (self.d / "comfy_ran").touch()
+        self.ask(CAPPED)
+        self.assertNotIn("comfyui free", self.log())
+
+    def test_out_of_vram_frees_comfyui_and_asks_again(self):
+        self.turns(gpu_strict_turns=False)
+        for model in (CAPPED, SHARED):
+            for stream in (False, True):
+                with self.subTest(model=model, stream=stream):
+                    self.ask(model)
+                    self.comfy_start()
+                    (self.d / "comfy_vram").touch()
+                    (self.d / "log").unlink(missing_ok=True)
+                    r = self.ask(model, "KVCOMFY", stream=stream)
+                    self.assertEqual(r.status_code, 200, r.text)
+                    self.assertIn("streamed" if stream else "from the local model", r.text)
+                    self.assertNotIn("no room", r.text)
+                    self.assertEqual(r.text.count('"role"'), 1)
+                    self.assertEqual(self.log(), ["engine answers", "comfyui free", "engine answers"])
+
+    def test_a_stream_without_room_fails_after_one_more_try(self):
+        self.turns(gpu_strict_turns=False)
+        r = self.ask(CAPPED, "KVFULL", stream=True)
+        self.assertIn("no room", r.text)
+        self.assertEqual(self.log(), ["engine answers"] * 2)
+        self.assertEqual(self.last()["state"], "error")
+
+    def test_strict_turns_override_a_limit(self):
+        self.ask(CAPPED)
+        self.comfy_start()
+        self.assertEqual(self.status()["running"], [])
+
+    def test_bad_vram_limit_is_refused(self):
+        p = json.loads((self.etc / "profiles" / f"{CAPPED}.json").read_text())
+        p["options"] = {"vram_limit_mib": "16 GiB"}
+        self.assertEqual(self.c.put(f"/api/profiles/{CAPPED}", json=p).status_code, 400)
 
     def test_page_start_without_force_asks_first(self):
         self.ask(BIG)
@@ -373,14 +431,14 @@ class Manager(unittest.TestCase):
 
     def test_every_cloud_route_has_its_own_local_backup(self):
         tiers = self.c.get("/api/router").json()["tiers"]
-        self.assertEqual({r["backup"] for r in tiers.values()}, {"qwen4-ou-basalt-1m"})
+        self.assertEqual({r["backup"] for r in tiers.values()}, {"qwen4-ou-basalt-500k"})
         cloud = [t for t, r in tiers.items() if r["provider"] != "local"]
         self.router(tiers={t: {"backup": BIG} for t in cloud} | {"creative": {"backup": SHARED}}, allow_claude=False)
         for t in cloud:
             self.ask("smart-llm", f"backup for {t}", headers={"x-llm-route": t})
             self.assertEqual(self.last()["profile"], SHARED if t == "creative" else BIG, t)
         self.ask("smart-llm", "what is 5+5")
-        self.assertEqual(self.last()["profile"], "qwen4-ou-basalt-1m")
+        self.assertEqual(self.last()["profile"], "qwen4-ou-basalt-500k")
         self.assertEqual([x for x in self.log() if x.startswith("claude")], [])
 
     def test_limit_reached_goes_to_the_routes_backup_until_it_resets(self):

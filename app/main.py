@@ -21,7 +21,7 @@ from . import audio, claude_cli, cloud, engines, hub, library, profiles, router,
 from .downloads import DL
 from .monitor import DONE, MON
 from .config import LOG_DIR, SETTINGS, SETTINGS_FILE, STATIC_DIR, api_key, write_json
-from .supervisor import SUP, Busy, Gone
+from .supervisor import COMFY_BASE_MIB, SUP, Busy, Gone
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
 log = logging.getLogger("main")
@@ -699,13 +699,73 @@ async def _or_abort(rec, aw, cancel: bool = True):
     raise Aborted
 
 
-def _relay(rec, upstream, path: str, label: str, on_chunk=None, on_end=None) -> StreamingResponse:
+class _Head:
+    """The start of a streamed answer, held back until it says something: the engine sends "no room" inside a stream
+    it already answered 200 to, and that can only be tried again while the caller has not been sent anything."""
+
+    HOLD_S = 8.0          # then the stream goes on as it is: a long prompt must not look dead to the caller
+
+    def __init__(self, upstream):
+        self.upstream, self.chunks, self.error = upstream, [], ""
+        self.it, self.next = upstream.aiter_raw().__aiter__(), None
+
+    async def read(self) -> "_Head":
+        buf, deadline = b"", time.time() + self.HOLD_S
+        while (left := deadline - time.time()) > 0:
+            self.next = self.next or asyncio.ensure_future(self.it.__anext__())
+            done, _ = await asyncio.wait({self.next}, timeout=left)
+            if not done or self.next.exception():        # time is up, or the end or a break: rest() tells the caller
+                break
+            self.chunks.append(self.next.result())
+            self.next = None
+            *lines, buf = (buf + self.chunks[-1]).split(b"\n")
+            if any(self._tells(x.strip()) for x in lines):
+                break
+        return self
+
+    def _tells(self, line: bytes) -> bool:
+        """True for an error (kept in self.error) or the first piece of the answer, not for what comes before them."""
+        if not line.startswith(b"data:"):
+            return False                                 # a keep-alive, an event name, a blank line
+        try:
+            ev = json.loads(line[5:])
+        except ValueError:
+            return True
+        if not isinstance(ev, dict):
+            return True
+        self.error = _error_text(line[5:]) or (str(ev.get("message") or "") if ev.get("type") == "error" else "")
+        if self.error:
+            return True
+        if "choices" in ev:
+            return any(c.get("text") or c.get("finish_reason") or any(v for k, v in (c.get("delta") or {}).items() if k != "role")
+                       for c in ev["choices"] or [])
+        return ev.get("type") not in ("message_start", "ping", "response.created", "response.in_progress", "response.queued")
+
+    async def rest(self):
+        for c in self.chunks:
+            yield c
+        try:
+            if self.next:
+                yield await self.next
+            while True:
+                yield await self.it.__anext__()
+        except StopAsyncIteration:
+            return
+
+    async def close(self) -> None:
+        if self.next and not self.next.done():
+            self.next.cancel()
+            await asyncio.wait({self.next})
+        await self.upstream.aclose()
+
+
+def _relay(rec, upstream, path: str, label: str, on_chunk=None, on_end=None, head: _Head | None = None) -> StreamingResponse:
     """Stream the upstream answer to the caller, feeding the monitor; an abort from the page ends it."""
     is_sse = rec.stream or "text/event-stream" in upstream.headers.get("content-type", "")
 
     async def relay():
         outcome = "disconnected"
-        chunks = upstream.aiter_raw().__aiter__()
+        chunks = head.rest() if head else upstream.aiter_raw().__aiter__()
         stop = asyncio.ensure_future(rec.abort_event.wait())
         nxt = None
         try:
@@ -807,6 +867,8 @@ async def _serve_cloud(request: Request, path: str, body: dict, rec, cands: list
 _CONTEXT_FULL = re.compile(r"context (size|length|window)|exceeds? the (available )?context|too many tokens|"
                            r"maximum context|prompt is too long|n_ctx", re.I)
 _KV_ROOM = "asking again continues it"     # the engine's promise: a full KV pool keeps the conversation, a re-ask continues it
+# any engine error that says the VRAM ran out, a full KV pool with no running request to wait for included
+_NO_VRAM = re.compile(r"KV pool ha[sd] no room|out of (device |GPU |CUDA )?memory|\bno VRAM\b", re.I)
 
 
 def _error_text(raw: bytes) -> str:
@@ -971,9 +1033,36 @@ async def _answer(path: str, request: Request, body: dict, name: str, rec):
     # audio for a model that cannot hear: transcribe it on the CPU first, before the model is loaded or used
     if (r := await hear(p["slug"])) is not None:
         return r
+    async def free_comfy() -> str | None:
+        """The engine ran out of VRAM: unload ComfyUI's idle models before the request is tried again. "freed" when
+        they gave memory back. "busy" while ComfyUI has a job, which is waited out (up to comfyui_wait_s); a model with
+        a VRAM limit of its own does not need that. None when ComfyUI is not running or holds nothing to give."""
+        c = await SUP.comfy_poll()
+        if c and not c["busy"] and c["vram_mib"] <= COMFY_BASE_MIB:
+            return None
+        try:
+            return "freed" if c and (await SUP.comfy_free(f"{p['slug']} ran out of VRAM"))["freed"] else None
+        except Busy:
+            return None if profiles.own_budget(p) else "busy"
+        except (ValueError, httpx.HTTPError):
+            return None
+
+    async def load():
+        try:
+            return await SUP.ensure(p["slug"], gone)
+        except RuntimeError as e:                      # it did not start: once more if ComfyUI beside it can make room
+            if not profiles.shares_card(p) or await free_comfy() != "freed":
+                raise
+            SUP.note(f"{p['slug']} could not start ({e}); ComfyUI's VRAM freed, trying again")
+            return await SUP.ensure(p["slug"], gone)
+
     if proc is None:
         try:
-            proc = await _or_abort(rec, SUP.ensure(p["slug"], gone), cancel=False)
+            # who is asking, so a render loading the model between its own stages is not told the GPU
+            # is taken by itself (system.render_busy skips the caller's own render)
+            c = request.client
+            SUP.requester = await asyncio.to_thread(system.peer_pid, c.host if c else None, c.port if c else None)
+            proc = await _or_abort(rec, load(), cancel=False)
         except Aborted:
             return aborted()
         except Busy as e:
@@ -995,6 +1084,8 @@ async def _answer(path: str, request: Request, body: dict, name: str, rec):
     room_wait = float(SETTINGS.get("kv_room_wait_s", 3.0))
     room_tries = int(SETTINGS.get("kv_room_max_wait_s", 90.0) // room_wait) if room_wait > 0 else 0
     room_i = 0
+    kv_t0 = time.time()
+
     while True:
         try:
             req = CLIENT.build_request("POST", url, json=body, headers=headers)
@@ -1009,29 +1100,49 @@ async def _answer(path: str, request: Request, body: dict, name: str, rec):
             if c := cloud_on_error():
                 return await to_cloud(f"{p['slug']} did not answer ({type(e).__name__})", c)
             return fail(502, f"{p['slug']} did not answer: {e}")
-        # A full KV pool is not a failed request: the engine keeps the conversation, so asking again
-        # continues it once the running requests end and the pool has room. Read the small answers (an
-        # error, or a whole JSON reply) to tell that from a real failure; a stream keeps streaming —
-        # its client sees the error event and re-asks.
-        if upstream.status_code >= 400 or not rec.stream:
-            try:
+        # Running out of VRAM is not yet a failed request: ComfyUI's idle models are unloaded and it is asked again
+        # before the caller hears of it. Read what tells that from a real answer: an error or a whole JSON reply, or
+        # the start of a stream (an error that comes after the first words cannot be taken back).
+        head = None
+        try:
+            if upstream.status_code >= 400 or not rec.stream:
                 raw = await _or_abort(rec, upstream.aread(), cancel=False)
-            except Aborted:
-                proc.active -= 1
                 await upstream.aclose()
-                return aborted()
+                msg = _error_text(raw)
+            else:
+                head = _Head(upstream)
+                msg = (await _or_abort(rec, head.read())).error
+        except Aborted:
+            proc.active -= 1
+            await (head.close() if head else upstream.aclose())
+            return aborted()
+        except httpx.HTTPError as e:
+            proc.active -= 1
             await upstream.aclose()
-            msg = _error_text(raw)
-            if _KV_ROOM in msg and room_i < room_tries:
+            if c := cloud_on_error():
+                return await to_cloud(f"{p['slug']} did not answer ({type(e).__name__})", c)
+            return fail(502, f"{p['slug']} did not answer: {e}")
+        if p.get("gpu") and _NO_VRAM.search(msg):
+            comfy = await free_comfy()
+            # tried again: while ComfyUI's job runs (no VRAM limit of its own), as long as other requests hold the pool
+            # (asking again continues the conversation) or ComfyUI keeps giving memory back, and once in any case
+            wait_job = comfy == "busy" and time.time() - kv_t0 < SETTINGS.get("comfyui_wait_s", 3600)
+            if comfy != "busy":
                 room_i += 1
-                rec.route = f"{p['slug']}: no KV room; asking again ({room_i}/{room_tries})"
-                SUP.note(f"request {rec.id}: {p['slug']} had no KV room; asking again ({room_i}/{room_tries})")
+            if wait_job or room_i <= (room_tries if comfy == "freed" or _KV_ROOM in msg else 0) or (room_i == 1 and comfy != "busy"):
+                did = {"freed": "ComfyUI's VRAM freed, ", "busy": "waiting for ComfyUI's job, "}.get(comfy, "")
+                rec.route = f"{p['slug']}: out of VRAM; {did}asking again"
+                SUP.note(f"request {rec.id}: {p['slug']} ran out of VRAM ({msg[:80]}); {did}asking again")
+                if head:
+                    await head.close()
                 try:
-                    await _or_abort(rec, asyncio.sleep(room_wait), cancel=False)
+                    if comfy != "freed":
+                        await _or_abort(rec, asyncio.sleep(room_wait), cancel=False)
                 except Aborted:
                     proc.active -= 1
                     return aborted()
                 continue
+        if head is None:
             proc.active -= 1
             rec.http_status = upstream.status_code
             rec.upstream_at = time.time()
@@ -1054,7 +1165,7 @@ async def _answer(path: str, request: Request, body: dict, name: str, rec):
             proc.active -= 1
             proc.last_used = time.time()
 
-        return _relay(rec, upstream, path, p["slug"], chunk, end)
+        return _relay(rec, upstream, path, p["slug"], chunk, end, head)
 
 
 def run() -> None:

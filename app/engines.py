@@ -68,7 +68,9 @@ FIELDS = {
         {"key": "spec", "label": "MTP drafter (built into the file)", "type": "bool", "default": True},
         {"key": "vision", "label": "Vision (built into the file)", "type": "bool", "default": True},
         {"key": "parallel", "label": "Parallel requests (--parallel, blank = default)", "type": "text", "default": ""},
-        {"key": "vram_reserve_mib", "label": "VRAM reserve in MiB (left free for other programs, e.g. ComfyUI; blank = 700)",
+        {"key": "vram_limit_mib", "label": "VRAM limit in MiB (the most this model may use, whatever else is on the card; blank = no limit)",
+         "type": "text", "default": ""},
+        {"key": "vram_reserve_mib", "label": "VRAM reserve in MiB (kept free on the card, or inside the limit if one is set; blank = 700)",
          "type": "text", "default": ""},
         {"key": "reasoning_effort", "label": "Reasoning effort", "type": "select", "default": "default",
          "choices": ["default", "none", "low", "medium", "high", "xhigh", "max"]},
@@ -91,7 +93,7 @@ FIELDS = {
          "default": ""},
     ],
 }
-FIELDS["basalt-old"] = FIELDS["basalt"]
+FIELDS["basalt-old"] = [f for f in FIELDS["basalt"] if f["key"] != "vram_limit_mib"]   # that build has no limit
 
 
 def load() -> dict:
@@ -125,6 +127,17 @@ def _opt(p: dict, key: str, field_default=None):
 
 def _defaults(engine: str) -> dict:
     return {f["key"]: f.get("default") for f in FIELDS.get(engine, COMMON)}
+
+
+def vram_limit_mib(p: dict) -> int:
+    """The most VRAM the profile's engine may use, in MiB; 0 = no limit. The engine counts its own use against it
+    (our patch in basalt's gpu_mem_info.hpp), so what else is on the card makes no difference to it."""
+    if p.get("engine") != "basalt":
+        return 0
+    v = str(_opt(p, "vram_limit_mib", "")).strip()
+    if v and not v.isdigit():
+        raise ValueError("VRAM limit must be a whole number of MiB")
+    return int(v or 0)
 
 
 def build(p: dict) -> tuple[list[str], str | None, dict]:
@@ -185,6 +198,8 @@ def build(p: dict) -> tuple[list[str], str | None, dict]:
             a += ["--parallel", str(o("parallel")).strip()]
         if str(o("vram_reserve_mib")).strip():
             a += ["--vram-reserve-mib", str(o("vram_reserve_mib")).strip()]
+        if limit := vram_limit_mib(p):
+            env["BASALT_VRAM_LIMIT_MIB"] = str(limit)
         if o("reasoning_effort") != "default":
             a += ["--reasoning-effort", o("reasoning_effort")]
         return a + extra, eng.get("cwd"), env

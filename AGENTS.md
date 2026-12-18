@@ -5,8 +5,8 @@ machine. It runs local LLMs on demand and is the only thing that should start or
 (`comfyui.service`, `http://127.0.0.1:8188`) or the GPU LLM services. **An LLM and ComfyUI do not fit on the card
 together.** They take turns, and the manager decides whose turn it is.
 **ComfyUI goes first when both want the card** (see "Turns" below).
-Profiles with `"coexist": true` could run beside ComfyUI, but **strict turns** (`gpu_strict_turns`, on by default)
-overrides that: every GPU LLM takes turns (see "Coexist profiles" below).
+The exception is a profile with `"coexist": true` (`qwen4-ou-basalt-500k`), which runs beside ComfyUI, each within a VRAM
+limit of its own. It needs **strict turns** (`gpu_strict_turns`) off, as it is today (see "Coexist profiles" below).
 
 If you use a local LLM, ComfyUI, or both, read "Handing the GPU over" below before writing any code that touches
 either.
@@ -163,7 +163,7 @@ is off, `smart-llm` is the local model.
 
 | Tier | For | Default |
 |---|---|---|
-| `basic` | short answers, extraction, simple rewriting | local `qwen4-ou-basalt-1m` |
+| `basic` | short answers, extraction, simple rewriting | local `qwen4-ou-basalt-500k` |
 | `creative-light` | captions, titles, short copy | Claude Haiku |
 | `medium` | ordinary code, analysis, comparison | Claude Haiku |
 | `hard` | hard reasoning, design, large code tasks | Claude Sonnet |
@@ -174,7 +174,7 @@ is off, `smart-llm` is the local model.
   request if it is idle (0.1 s; nothing is loaded for this); else keywords and length decide. Within an hour a
   conversation (same system prompt and first message) moves up to a higher tier, but not back down.
 - **When the model can't be used**, the next one down answers: Opus, Sonnet, Haiku, then the route's **local backup**
-  (`backup`, a local profile; `qwen4-ou-basalt-1m` by default), which waits its turn for the GPU. When the plan's limit
+  (`backup`, a local profile; `qwen4-ou-basalt-500k` by default), which waits its turn for the GPU. When the plan's limit
   is reached, the backup answers at once, until the limit resets. Reasons: the route is off or over its cap, the Claude plan's limit (or the share of it set on the
   page) is reached, or the request has `tools` or a `response_format`. So **an agent with tools always gets the local
   model**, unless a route goes to a provider that takes tools.
@@ -215,8 +215,8 @@ curl -s -X POST 'http://127.0.0.1:8600/api/comfyui/start?force=true&wait=true'
   open, and lets it through. **504:** ComfyUI did not come up
   in time (`comfyui_start_timeout_s`); see `journalctl -u comfyui`.
 - Without `force=true` it returns 409 if an LLM is loaded, instead of stopping it.
-- **A coexist model stays** (only with strict turns off): if the loaded model has `"coexist": true`, the start leaves it on the card — it holds
-  a VRAM reserve for ComfyUI — and answers 200: both stay online. Only the other models are stopped.
+- **A coexist model stays** (only with strict turns off): if the loaded model has `"coexist": true`, the start leaves it on
+  the card and answers 200: both stay online. Only the other models are stopped.
 - To free the card without starting ComfyUI, use `POST /api/gpu/yield` (returns `{"stopped": [...]}`). It gives running
   answers 120 s to end.
 
@@ -232,16 +232,38 @@ do that now: `POST /api/comfyui/free` (409 while it has a job).
 
 ### Coexist profiles (`"coexist": true`)
 
-**Off today:** strict turns (page, **GPU turns**) overrides `coexist`, and these profiles take turns like the rest. What
-follows applies only with strict turns off.
+**ComfyUI's limit follows the loaded model** (`comfyui_share_limit_mib` in settings, 15872 here; 0 = off): while a
+coexist model is loaded the manager writes `COMFYUI_VRAM_LIMIT_MIB` to a drop-in in `/run` and restarts an idle
+ComfyUI that lacks it; the next ComfyUI start without such a model removes it. A ComfyUI with a job is never restarted.
+This replaces the fixed setting in the table below.
 
-A coexist profile shares the card with ComfyUI instead of taking turns with it. `qwen4-ou-basalt-500k` is the
-first: Qwen4-35B-A3B OpenUncensored (Basalt NVFP4), 512000-token context, `--vram-reserve-mib 16384` — 16 GiB of
-the 32 GiB card for the LLM (basalt moves the experts that do not fit to its RAM tier), the rest for ComfyUI — and
-`"idle_minutes": 0`, so it never idle-stops. The page's profile editor has the checkbox (**Share the card with
-ComfyUI**), and a loaded one shows a "shares card" badge.
+Works only with strict turns off (page, **GPU turns**; off today). With them on, these profiles take turns like the rest.
 
-- A `/v1` request loads it without waiting for a ComfyUI job, and answers during one.
+A coexist profile shares the card with ComfyUI instead of taking turns with it. `qwen4-ou-basalt-500k` is the one in use:
+Qwen4-35B-A3B OpenUncensored (Basalt NVFP4), 512000-token context, `"idle_minutes": 0`, so it never idle-stops. The page's
+profile editor has the checkbox (**Share the card with ComfyUI**), and a loaded one shows a "shares card" badge.
+
+**Each side has a hard VRAM limit of 15872 MiB (15.5 GiB)** and does not depend on what the other holds. Two full 16 GiB
+halves do not fit: about 32200 MiB of the card is usable.
+
+| | Set in | Enforced by |
+|---|---|---|
+| LLM | the profile's **VRAM limit** (`vram_limit_mib`, sent as `BASALT_VRAM_LIMIT_MIB`) | our patch in `/opt/basalt-qwen4/include/basalt/core/gpu_mem_info.hpp`: the engine counts its own use against it. A rebuild or update of basalt must keep it |
+| ComfyUI | `COMFYUI_VRAM_LIMIT_MIB` in `comfyui.service.d/20-full-gpu.conf`, with `--reserve-vram 17` for the weights | `ComfyUI/custom_nodes/vram_limit`: PyTorch gets no more. A job that needs more gets an out-of-memory error instead of the LLM's memory |
+
+Measured on 2026-12-17, a MiniMax H3 video job beside ~90k-token prompts: LLM 15226 MiB at most, ComfyUI 15908, over 1 GiB
+of the card free throughout.
+
+Don't use `vram_reserve_mib` for this: it means "keep this much of the **card** free", so the model refuses requests ("KV pool
+has no room") as soon as ComfyUI fills its half.
+
+- With a limit: a `/v1` request loads the model at once, also during a ComfyUI job, and leaves ComfyUI's models alone.
+- Without a limit, a coexist profile waits for a running ComfyUI job before it loads, has ComfyUI's idle models unloaded first
+  (and after 1 idle minute while it runs), and a full KV pool waits for ComfyUI.
+- **Out of VRAM** (any GPU model: "KV pool has no room", "out of memory"): the manager unloads ComfyUI's idle models and asks
+  the engine again before the caller gets an error, at least once. This covers streams too: the start of a stream is held back
+  (8 s at most) until the first words or an error. A coexist model that cannot start gets one more try the same way. ComfyUI
+  with a job is never unloaded.
 - `/api/comfyui/start` leaves it running: the handoff answers 200 and both stay online.
 - A full-card model still takes the card over: a request for another GPU model stops it (after its in-flight
   requests; `Busy` while it answers) and stops ComfyUI too. It comes back on its next request; ComfyUI then waits

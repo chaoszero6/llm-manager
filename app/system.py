@@ -162,12 +162,16 @@ def affiliate_render() -> bool:
     return bool(_affiliate_pids())
 
 
-def render_busy() -> str | None:
+def render_busy(caller: int | None = None) -> str | None:
+    """What keeps a GPU model from loading. A render asking for the model itself is not one of them: the
+    affiliate render calls the model between its own ComfyUI stages, and refusing it because of its own
+    process makes that hand-over wait until render_wait_s runs out."""
     if film_render():
         return "a film render is using the GPU"
     if media_hold():
         return "a media job is using the GPU"
-    if affiliate_render():
+    aff = _affiliate_pids()
+    if aff and not set(aff) & set(ancestry(caller)):
         return "an affiliate video render is using the GPU"
     return None
 

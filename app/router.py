@@ -25,7 +25,7 @@ from .config import ETC, write_json
 log = logging.getLogger("router")
 FILE = ETC / "router.json"
 LOCAL = "local"
-BACKUP = "qwen4-ou-basalt-1m"         # the local profile every route starts out with
+BACKUP = "qwen4-ou-basalt-500k"       # the local profile every route starts out with
 HEADER = "x-llm-route"
 KEEP_S = 3600
 CLASSIFY_S = 8

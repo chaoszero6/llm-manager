@@ -37,6 +37,11 @@ def shares_card(p: dict | None) -> bool:
     return bool((p or {}).get("coexist")) and not SETTINGS.get("gpu_strict_turns", True)
 
 
+def own_budget(p: dict | None) -> bool:
+    """Shares the card and keeps to a VRAM limit of its own: what ComfyUI holds or does makes no difference to it."""
+    return shares_card(p) and engines.vram_limit_mib(p) > 0
+
+
 def get(slug: str) -> dict | None:
     f = _path(slug)
     return json.loads(f.read_text()) if f.exists() else None

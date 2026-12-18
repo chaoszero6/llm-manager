@@ -37,6 +37,10 @@ DEFAULT_SETTINGS = {
     # ---- turns on the card (the page's "GPU turns") ----
     # an LLM and ComfyUI are never on the card together, whatever a profile's "coexist" says
     "gpu_strict_turns": True,
+    # while a model that shares the card is loaded, ComfyUI keeps to this much VRAM (custom_nodes/vram_limit);
+    # otherwise it has the whole card. 0 = never touch ComfyUI. Set through a runtime drop-in in /run.
+    "comfyui_share_limit_mib": 0,
+    "comfyui_share_dropin": "/run/systemd/system/comfyui.service.d/50-llm-manager-share.conf",
     # an LLM request waits this long for ComfyUI's jobs (or a media job holding its lock) to end, then gets a 503
     "comfyui_wait_s": 3600,
     # ComfyUI waits this long for running LLM answers to end, then its caller gets a 409 (it keeps its place in
