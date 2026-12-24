@@ -72,6 +72,11 @@ DEFAULT_SETTINGS = {
     "comfyui_start_timeout_s": 300,
     # a running ComfyUI with no job for this many minutes has its models unloaded to free VRAM (0 = never)
     "comfyui_idle_free_min": 10,
+    # ...and after only comfyui_low_ram_idle_s seconds while the machine has less than this much RAM available (0 = off).
+    # Its cached models hold up to about 30 GB of host RAM too, and a job may wait for RAM without asking the manager
+    # (chat-app's videos wait for 20 GiB)
+    "comfyui_low_ram_mib": 24576,
+    "comfyui_low_ram_idle_s": 20,
     # a ComfyUI started through the manager is held for whoever asked until its first job, for at most this long:
     # an LLM load in that gap would otherwise stop it before the job is queued
     "comfyui_start_hold_s": 120,

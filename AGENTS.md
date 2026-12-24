@@ -227,8 +227,11 @@ two jobs of a multi-step pipeline, an LLM request can stop ComfyUI and take the 
 ### Back to the LLM afterwards
 
 Do nothing. The LLM is not reloaded when ComfyUI finishes. The next `/v1` request loads it, stopping the idle
-ComfyUI. ComfyUI unloads its own models after `comfyui_idle_free_min` idle minutes (5 today) without stopping. To
-do that now: `POST /api/comfyui/free` (409 while it has a job).
+ComfyUI. The manager unloads ComfyUI's models after `comfyui_idle_free_min` idle minutes (5 today) without stopping it,
+and after `comfyui_low_ram_idle_s` (20) idle seconds while less than `comfyui_low_ram_mib` (24576; 0 = off) of host RAM
+is available: its cached models hold about 30 GB of RAM after a video job, and Kin's videos wait for 20 GiB without
+telling the manager (2026-12-24: 4 minutes, until someone pressed Free VRAM). To unload them now:
+`POST /api/comfyui/free` (409 while it has a job).
 
 ### Coexist profiles (`"coexist": true`)
 

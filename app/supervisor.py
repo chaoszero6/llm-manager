@@ -77,6 +77,7 @@ class Supervisor:
         self.units: dict[str, dict] = {}      # systemd units started/stopped here: action, detail, error
         self.comfy: dict = {}                 # running ComfyUI: vram_mib, busy, last_active, freed_at (see comfy_poll)
         self.comfy_started: float | None = None   # when ComfyUI was last started here, for whoever asked (see comfy_busy)
+        self.comfy_job_seen = 0.0             # ... and when its queue last had a job in it (see _comfy_queue)
         self.comfy_tickets = 0                # ComfyUI starts waiting for LLM answers to end: ComfyUI is next in line
         self.comfy_grace = 0.0                # ... and until when a start that gave up keeps its place
         self.requester: int | None = None     # pid of the local process whose request is loading a model right now
@@ -237,14 +238,27 @@ class Supervisor:
         if not await self._comfy_units():
             self.comfy_started = None
             return None
-        q, last_job = await _comfy_api()
+        q, last_job = await self._comfy_queue()
         busy = _queue_text(q)
         if busy:
             return busy
-        t0, hold = self.comfy_started, SETTINGS.get("comfyui_start_hold_s", 120)
-        if t0 and time.time() - t0 < hold and not (last_job and last_job >= t0):
-            return f"ComfyUI was started {time.time() - t0:.0f} s ago for a job that has not run yet"
+        if self._comfy_held() and not (last_job and last_job >= self.comfy_started):
+            return f"ComfyUI was started {time.time() - self.comfy_started:.0f} s ago for a job that has not run yet"
         return None
+
+    async def _comfy_queue(self) -> tuple[dict | None, float | None]:
+        """_comfy_api(), noting when the queue had a job. The history alone does not tell that a job has run: a client
+        may delete its entry as soon as the job ends."""
+        t = time.time()                     # before asking: a job seen now must not count for a start made meanwhile
+        q, last_job = await _comfy_api()
+        if _queue_text(q):
+            self.comfy_job_seen = t
+        return q, last_job
+
+    def _comfy_held(self) -> bool:
+        """ComfyUI was started here a moment ago, and no job has been seen in its queue since."""
+        t0 = self.comfy_started
+        return bool(t0 and time.time() - t0 < SETTINGS.get("comfyui_start_hold_s", 120) and self.comfy_job_seen < t0)
 
     def _leaving(self) -> list[Proc]:
         """The GPU models that make room for ComfyUI: all but those that share the card with it."""
@@ -353,7 +367,7 @@ class Supervisor:
             return self.comfy
         now, c = time.time(), self.comfy
         c.setdefault("since", now)
-        q, last_job = await _comfy_api()
+        q, last_job = await self._comfy_queue()
         c.update(unit=units[0], answers=q is not None, busy=_queue_text(q), vram_mib=await self._comfy_vram(units))
         last = max(c.get("last_active") or 0, last_job or 0, now if c["busy"] else 0)
         c["last_active"] = last or None
@@ -397,14 +411,27 @@ class Supervisor:
         running = [profiles.get(p.slug) for p in self.running_gpu()]
         shared = any(profiles.shares_card(p) and not profiles.own_budget(p) for p in running)
         mins = 1 if shared else int(SETTINGS.get("comfyui_idle_free_min") or 0)
-        if (not c or mins <= 0 or c["idle_s"] is None or c["idle_s"] < mins * 60
-                or c["vram_mib"] <= COMFY_BASE_MIB
+        if (not c or c["idle_s"] is None
                 or (c.get("freed_at") and (c.get("last_active") or 0) <= c["freed_at"])):   # no job since the last free
             return
+        if mins > 0 and c["idle_s"] >= mins * 60 and c["vram_mib"] > COMFY_BASE_MIB:
+            why = f"idle for {mins} min"
+        elif not (why := self._low_ram(c)):
+            return
         try:
-            await self.comfy_free(f"idle for {mins} min")
+            await self.comfy_free(why)
         except (Busy, ValueError, httpx.HTTPError) as e:
             log.info("ComfyUI auto-free skipped: %s", e)
+
+    def _low_ram(self, c: dict) -> str | None:
+        """A reason to unload an idle ComfyUI early: the machine is short of RAM, and its cached models hold a lot of it.
+        Whoever waits for that RAM (a video job that needs 20 GiB) may not have asked the manager for anything. Not
+        for a ComfyUI that was just started for a job, nor one that has run none (it holds nothing)."""
+        low = int(SETTINGS.get("comfyui_low_ram_mib") or 0)
+        if not low or not c.get("last_active") or c["idle_s"] < SETTINGS["comfyui_low_ram_idle_s"] or self._comfy_held():
+            return None
+        free = system.memory()["available_mib"]
+        return f"idle for {c['idle_s']} s and only {free / 1024:.1f} GiB of RAM available" if free < low else None
 
     async def _drain(self, proc, timeout: float = 120.0) -> None:
         """Let in-flight requests finish before the GPU leaves: a client mid-stream (an agent turn
@@ -732,6 +759,11 @@ class Supervisor:
         while True:
             await asyncio.sleep(2)
             tick += 1
+            if self._comfy_held():                  # watch for its first job, which may be short and leave no history
+                try:
+                    await self.comfy_busy()
+                except Exception:                   # noqa: BLE001 - never stop the supervisor loop
+                    log.exception("ComfyUI queue check failed")
             for proc in list(self.procs.values()):
                 if proc.popen and proc.popen.poll() is not None and proc.status in ("starting", "running") and not proc.stopping:
                     code = proc.popen.returncode
